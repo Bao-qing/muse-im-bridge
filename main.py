@@ -210,9 +210,14 @@ def main(argv=None) -> int:
 
     main_task = loop.create_task(engine.start())
 
+    shutdown_requested = False
+
     def _shutdown():
+        nonlocal shutdown_requested
+        if shutdown_requested:
+            return
+        shutdown_requested = True
         logger.info("Shutdown signal received. Stopping...")
-        loop.create_task(engine.stop())
         main_task.cancel()
 
     for sig in (signal.SIGINT, signal.SIGTERM):

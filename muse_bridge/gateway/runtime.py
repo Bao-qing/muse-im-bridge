@@ -36,6 +36,8 @@ class UnifiedGateway:
         self._tasks = set()
         self._running = False
         self._stopping = False
+        self._stop_owner = None
+        self._stop_done = asyncio.Event()
 
     def mount(self, adapter, *, name=None):
         key = name or adapter.name
@@ -311,17 +313,23 @@ class UnifiedGateway:
     async def stop(self):
         # Cancelling a driver/start task re-enters finally:stop(). Never let that
         # task wait for the shutdown which is itself waiting for its cancellation.
+        current = asyncio.current_task()
         if self._stopping:
+            if current is not None and current not in self._tasks and current is not self._stop_owner:
+                await self._stop_done.wait()
             return
         self._stopping = True
+        self._stop_owner = current
         self._running = False
-        await self.feed.stop()
-        if self.events is not None:
-            await self.events.stop()
-        current = asyncio.current_task()
-        for task in list(self._tasks):
-            if task is not current:
-                task.cancel()
-        await asyncio.gather(*(task for task in self._tasks if task is not current), return_exceptions=True)
-        await asyncio.gather(*(a.stop() for a in self.adapters.values() if a.is_enabled), return_exceptions=True)
-        self.muse_service.interactions.close()
+        try:
+            await self.feed.stop()
+            if self.events is not None:
+                await self.events.stop()
+            for task in list(self._tasks):
+                if task is not current:
+                    task.cancel()
+            await asyncio.gather(*(task for task in self._tasks if task is not current), return_exceptions=True)
+            await asyncio.gather(*(a.stop() for a in self.adapters.values() if a.is_enabled), return_exceptions=True)
+            self.muse_service.interactions.close()
+        finally:
+            self._stop_done.set()

@@ -647,6 +647,45 @@ class UnifiedGatewayCase(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
             await asyncio.gather(*pump._workers.values(), return_exceptions=True)
 
+    async def test_concurrent_external_stop_waits_for_shutdown_completion(self):
+        driver, _ = self.driver()
+        stop_entered = asyncio.Event()
+        release_stop = asyncio.Event()
+        completed = False
+
+        async def slow_stop():
+            nonlocal completed
+            stop_entered.set()
+            await release_stop.wait()
+            completed = True
+
+        driver.stop = slow_stop
+        first = asyncio.create_task(self.gateway.stop())
+        await stop_entered.wait()
+        second = asyncio.create_task(self.gateway.stop())
+        await asyncio.sleep(0)
+        self.assertFalse(second.done())
+        self.assertFalse(completed)
+        release_stop.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 3)
+        self.assertTrue(completed)
+
+    async def test_reentrant_stop_from_managed_task_does_not_deadlock(self):
+        driver, _ = self.driver()
+        started = asyncio.Event()
+
+        async def reentrant_worker():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await self.gateway.stop()
+
+        self.gateway._spawn(reentrant_worker())
+        await started.wait()
+        await asyncio.wait_for(self.gateway.stop(), 3)
+        self.assertTrue(self.gateway._stop_done.is_set())
+
     def test_platform_modules_do_not_import_business_services(self):
         root = Path(__file__).resolve().parents[1] / "muse_bridge" / "adapters"
         for py_file in root.rglob("*.py"):
