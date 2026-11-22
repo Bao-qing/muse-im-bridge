@@ -441,6 +441,41 @@ class UnifiedGatewayCase(unittest.IsolatedAsyncioTestCase):
         ob_ctx.send_notice.assert_awaited_once()
         disabled_ctx.send_notice.assert_not_awaited()
 
+    async def test_startup_without_credentials_sends_single_login_notice_even_with_event_pump(self):
+        driver, ctx = self.driver()
+        self.service.verify_connection = MagicMock(return_value=False)
+        self.service.token_manager.has_credentials.return_value = False
+        notified = asyncio.Event()
+
+        async def hold(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        async def record_notice(target, text):
+            await asyncio.sleep(0)
+            notified.set()
+
+        driver.start = AsyncMock(side_effect=hold)
+        ctx.send_notice = AsyncMock(side_effect=record_notice)
+        self.service.interaction_protocol.run = AsyncMock(side_effect=hold)
+        running = asyncio.create_task(self.gateway.start())
+        try:
+            await asyncio.wait_for(notified.wait(), 3)
+            # Let both _startup_login_notice and MuseEventPump._run_loop settle.
+            await asyncio.sleep(0.05)
+            ctx.send_notice.assert_awaited_once()
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+
+    async def test_login_notice_deduplicates_until_login_mode_exits(self):
+        _, ctx = self.driver()
+        ctx.send_notice = AsyncMock()
+        await asyncio.gather(self.gateway.login_required(), self.gateway.login_required())
+        ctx.send_notice.assert_awaited_once()
+        ctx.exit_login_mode()
+        await self.gateway.login_required()
+        self.assertEqual(ctx.send_notice.await_count, 2)
+
     async def test_distinct_routes_cannot_share_another_mutable_repository(self):
         driver, ctx = self.driver()
         other = Driver(dataclasses.replace(driver.config, routes_file=str(self.root / "different-routes.json")),

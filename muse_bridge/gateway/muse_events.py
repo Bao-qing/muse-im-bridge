@@ -101,6 +101,10 @@ class MuseEventPump(OutboundDispatcher):
     async def _notify_login_required(self):
         await self.gateway.login_required()
 
+    def reset_login_alert(self):
+        super().reset_login_alert()
+        self.gateway.reset_login_notice()
+
     def _is_event_already_handled(self, session_id, mid):
         owners = [ctx for ctx in self.gateway.contexts.values() if ctx.owns_session(session_id)]
         return not owners or all(ctx.outbound_pusher._is_event_already_handled(session_id, mid) for ctx in owners)

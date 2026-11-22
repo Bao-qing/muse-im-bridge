@@ -132,6 +132,9 @@ class ChannelContext:
     def exit_login_mode(self):
         self._in_login_fallback = False
         self.outbound_pusher.reset_login_alert()
+        reset = getattr(self.gateway, "reset_login_notice", None)
+        if callable(reset):
+            reset(self)
 
     async def _notify_admin_login(self, target):
         from ..muse.interactions import LOGIN_RELOGIN_NOTICE

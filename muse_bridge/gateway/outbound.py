@@ -651,7 +651,7 @@ class OutboundDispatcher:
                         raise
 
                 client = await loop.run_in_executor(None, _connect_client)
-                self._login_alerted = False
+                self.reset_login_alert()
 
                 # Compatibility fallback if a test mock does not implement `subscribe`
                 if not hasattr(client, "subscribe"):

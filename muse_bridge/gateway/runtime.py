@@ -38,6 +38,8 @@ class UnifiedGateway:
         self._stopping = False
         self._stop_owner = None
         self._stop_done = asyncio.Event()
+        self._login_notice_lock = asyncio.Lock()
+        self._login_notified = set()
 
     def mount(self, adapter, *, name=None):
         key = name or adapter.name
@@ -117,8 +119,10 @@ class UnifiedGateway:
         config = self._account_config(adapter)
         seed_main = (getattr(config, "seed_main_session", True) and config is adapter.config
                      and (current is None or current.account_identity() == identity))
-        if current is not None and config is adapter.config:
-            config = dataclasses.replace(config, session_bindings={})
+        if current is not None:
+            self._login_notified.discard(current)
+            if config is adapter.config:
+                config = dataclasses.replace(config, session_bindings={})
         self.contexts[adapter] = ChannelContext(adapter, self, config=config, seed_main=seed_main)
         self._contexts_ready.set()
 
@@ -254,22 +258,31 @@ class UnifiedGateway:
         item.context["background_target"] = (ctx.name, ctx.account_identity(), target)
         return await ctx.notify_background_approval(item, text, target)
 
+    def reset_login_notice(self, ctx=None):
+        if ctx is None:
+            self._login_notified.clear()
+        else:
+            self._login_notified.discard(ctx)
+
     async def login_required(self):
         for ctx in self.contexts.values():
             ctx.enter_login_mode()
-        for ctx in self.contexts.values():
-            if not ctx.is_enabled:
-                continue
-            target = ctx.notification_target()
-            if not target:
-                continue
-            try:
-                await ctx.send_notice(target, "【系统提示】" + LOGIN_RELOGIN_NOTICE)
-            except Exception as exc:
-                logger.warning(
-                    "Login notice delivery unconfirmed for %s; gateway stays available. error=%s",
-                    ctx.name, safe_error(exc),
-                )
+        async with self._login_notice_lock:
+            for ctx in list(self.contexts.values()):
+                if not ctx.is_enabled or ctx in self._login_notified:
+                    continue
+                target = ctx.notification_target()
+                if not target:
+                    continue
+                try:
+                    await ctx.send_notice(target, "【系统提示】" + LOGIN_RELOGIN_NOTICE)
+                except Exception as exc:
+                    logger.warning(
+                        "Login notice delivery unconfirmed for %s; gateway stays available. error=%s",
+                        ctx.name, safe_error(exc),
+                    )
+                else:
+                    self._login_notified.add(ctx)
 
     async def _startup_login_notice(self):
         await self._contexts_ready.wait()
