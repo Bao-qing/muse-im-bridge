@@ -112,6 +112,8 @@ class OneBotAdapter(BaseAdapter):
             access_token=config.access_token,
             on_message=self.handle_event,
             route=active_route,
+            on_self_id=self._on_self_id,
+            on_connect=self._on_gateway_connect,
         )
         self.self_id: Optional[str] = None
         # file_id -> group id of a received group file (get_group_file_url needs it).
@@ -242,13 +244,22 @@ class OneBotAdapter(BaseAdapter):
     def is_enabled(self) -> bool:
         return bool(self.config.enabled and self.config.base_url)
 
+    def _on_self_id(self, self_id: str) -> None:
+        if not self_id:
+            return
+        self.self_id = self_id
+        if self.host:
+            self.host.identity_changed(self)
+
+    async def _on_gateway_connect(self) -> None:
+        if not self.self_id:
+            await self.prepare()
+
     async def prepare(self):
         try:
             info = await asyncio.to_thread(self.client.get_login_info)
             if info.get("user_id"):
-                self.self_id = str(info["user_id"])
-                if self.host:
-                    self.host.identity_changed(self)
+                self._on_self_id(str(info["user_id"]))
         except Exception as exc:
             logger.warning("OneBot identity pending: %s", safe_error(exc))
 
@@ -302,9 +313,7 @@ class OneBotAdapter(BaseAdapter):
         msg_id = str(event.get("message_id") or "")
         self_id = str(event["self_id"]) if event.get("self_id") else self.self_id or self.gateway.self_id
         if self_id:
-            self.self_id = self_id
-            if self.host:
-                self.host.identity_changed(self)
+            self._on_self_id(self_id)
         user = str(event.get("user_id") or "")
         if self_id and user == self_id:
             return

@@ -184,6 +184,96 @@ class TestOneBotGateway(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(gateway._running)
         gateway._ws.close.assert_awaited_once()
 
+    async def test_late_lifecycle_meta_event_notifies_host_and_unblocks_contexts_ready(self):
+        from muse_bridge.adapters.onebot.adapter import OneBotAdapter
+        from muse_bridge.config.models import OneBotConfig
+        from muse_bridge.gateway.runtime import UnifiedGateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = OneBotConfig(
+                enabled=True,
+                base_url="http://127.0.0.1:3000",
+                ws_url="ws://127.0.0.1:3001",
+                routes_file=os.path.join(tmp, "routes.json"),
+                session_map_file=os.path.join(tmp, "sessions.json"),
+                delivered_file=os.path.join(tmp, "delivered.jsonl"),
+                push_state_file=os.path.join(tmp, "push.json"),
+            )
+            client = mock.Mock()
+            client.get_login_info.side_effect = OSError("napcat not ready yet")
+            service = mock.Mock()
+            service.config = mock.Mock(session_id="")
+            service.interactions = mock.Mock(managed_sessions=set())
+            runtime = UnifiedGateway(service)
+            adapter = runtime.mount(OneBotAdapter(cfg, client=client))
+
+            # Startup prepare fails while NapCat is still offline; context is not ready yet.
+            await adapter.prepare()
+            self.assertFalse(runtime._contexts_ready.is_set())
+            self.assertNotIn(adapter, runtime.contexts)
+
+            frames = [{"post_type": "meta_event", "meta_event_type": "lifecycle", "self_id": 123456}]
+
+            async def recv():
+                if frames:
+                    return json.dumps(frames.pop(0))
+                adapter.gateway._running = False
+                raise RuntimeError("closed")
+
+            ws = mock.Mock(recv=mock.AsyncMock(side_effect=recv))
+            cm = mock.MagicMock()
+            cm.__aenter__ = mock.AsyncMock(return_value=ws)
+            cm.__aexit__ = mock.AsyncMock(return_value=False)
+            with mock.patch("muse_bridge.adapters.onebot.gateway.websockets",
+                            mock.Mock(connect=mock.Mock(return_value=cm))):
+                await adapter.gateway.start()
+            await asyncio.sleep(0)
+            self.assertEqual(adapter.account_identity(), "123456")
+            self.assertTrue(runtime._contexts_ready.is_set())
+            self.assertIn(adapter, runtime.contexts)
+
+    async def test_ws_connect_fallback_queries_login_info_when_no_meta_event_arrives(self):
+        from muse_bridge.adapters.onebot.adapter import OneBotAdapter
+        from muse_bridge.config.models import OneBotConfig
+        from muse_bridge.gateway.runtime import UnifiedGateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = OneBotConfig(
+                enabled=True,
+                base_url="http://127.0.0.1:3000",
+                ws_url="ws://127.0.0.1:3001",
+                routes_file=os.path.join(tmp, "routes.json"),
+                session_map_file=os.path.join(tmp, "sessions.json"),
+                delivered_file=os.path.join(tmp, "delivered.jsonl"),
+                push_state_file=os.path.join(tmp, "push.json"),
+            )
+            client = mock.Mock()
+            client.get_login_info.side_effect = [OSError("offline"), {"user_id": 987654}]
+            service = mock.Mock()
+            service.config = mock.Mock(session_id="")
+            service.interactions = mock.Mock(managed_sessions=set())
+            runtime = UnifiedGateway(service)
+            adapter = runtime.mount(OneBotAdapter(cfg, client=client))
+
+            await adapter.prepare()
+            self.assertFalse(runtime._contexts_ready.is_set())
+
+            async def recv():
+                await asyncio.wait_for(runtime._contexts_ready.wait(), timeout=2)
+                adapter.gateway._running = False
+                raise RuntimeError("closed")
+
+            ws = mock.Mock(recv=mock.AsyncMock(side_effect=recv))
+            cm = mock.MagicMock()
+            cm.__aenter__ = mock.AsyncMock(return_value=ws)
+            cm.__aexit__ = mock.AsyncMock(return_value=False)
+            with mock.patch("muse_bridge.adapters.onebot.gateway.websockets",
+                            mock.Mock(connect=mock.Mock(return_value=cm))):
+                await adapter.gateway.start()
+            self.assertEqual(adapter.account_identity(), "987654")
+            self.assertTrue(runtime._contexts_ready.is_set())
+            self.assertIn(adapter, runtime.contexts)
+
 
 class TestSegments(unittest.TestCase):
     def test_text_mentions_reply_and_media(self):

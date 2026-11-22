@@ -54,14 +54,19 @@ class OneBotGateway:
         on_message: Callable[[dict], Coroutine[Any, Any, None]],
         *,
         route: NetworkRoute | None = None,
+        on_self_id: Optional[Callable[[str], None]] = None,
+        on_connect: Optional[Callable[[], Coroutine[Any, Any, None]]] = None,
     ):
         self.ws_url = ws_url.rstrip("/")
         self.access_token = access_token
         self.on_message = on_message
+        self.on_self_id = on_self_id
+        self.on_connect = on_connect
         self.route = route or DIRECT_ROUTE
         self.self_id: Optional[str] = None
         self._running = False
         self._ws = None
+        self._connect_tasks: set[asyncio.Task] = set()
 
     async def start(self) -> None:
         if websockets is None:
@@ -91,6 +96,10 @@ class OneBotGateway:
                     logger.info("Connected to OneBot WS at %s", safe_url(self.ws_url))
                     _trace_gateway("connect.end", connection_id,
                                    duration_ms=(time.perf_counter() - started) * 1000)
+                    if self.on_connect is not None:
+                        task = asyncio.create_task(self._safe_on_connect())
+                        self._connect_tasks.add(task)
+                        task.add_done_callback(self._connect_tasks.discard)
                     while self._running:
                         msg_raw = await ws.recv()
                         # No raw JSON, attachment, quoted message or OTP text at this layer.
@@ -105,8 +114,16 @@ class OneBotGateway:
 
                         post_type = event.get("post_type")
                         if post_type == "meta_event":
-                            if event.get("meta_event_type") == "lifecycle" and event.get("self_id"):
-                                self.self_id = str(event["self_id"])
+                            raw_sid = event.get("self_id")
+                            if raw_sid:
+                                sid = str(raw_sid).strip()
+                                if sid and sid != self.self_id:
+                                    self.self_id = sid
+                                    if self.on_self_id is not None:
+                                        try:
+                                            self.on_self_id(sid)
+                                        except Exception as e:
+                                            logger.error("OneBot self_id callback failed: %s", safe_error(e))
                             continue
                         # "message_sent" (the bot's own messages) is never dispatched.
                         if post_type == "message":
@@ -128,12 +145,25 @@ class OneBotGateway:
 
     async def stop(self) -> None:
         self._running = False
+        tasks = [t for t in self._connect_tasks if not t.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         ws = self._ws
         if ws is not None:
             try:
                 await asyncio.wait_for(ws.close(), timeout=1.0)
             except Exception:
                 pass
+
+    async def _safe_on_connect(self) -> None:
+        try:
+            await self.on_connect()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("OneBot on_connect callback failed: %s", safe_error(e))
 
     async def _safe_dispatch(self, event: dict) -> None:
         try:
