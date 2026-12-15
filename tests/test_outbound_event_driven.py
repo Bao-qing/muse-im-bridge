@@ -9,12 +9,13 @@ import unittest
 from unittest import mock
 
 from gateway_helpers import make_qq_outbound
-from muse_bridge.gateway.delivery import GatewayOutbound
 from muse_bridge.adapters.qq.route_manager import RouteManager
 from muse_bridge.config.models import QQConfig
 from muse_bridge.core.session_map import SessionMapper
+from muse_bridge.gateway.delivery import GatewayOutbound
+from muse_bridge.gateway.muse_events import MuseEventPump
 from muse_bridge.muse.client.client import MuseClient, PushSubscription
-from muse_bridge.muse.client.errors import SubscribeError
+from muse_bridge.muse.client.errors import ConnectionLost, HandshakeError, SubscribeError
 from muse_bridge.muse.client.push import PushTurnTracker
 
 
@@ -343,9 +344,9 @@ class TestOutboundEventDriven(unittest.IsolatedAsyncioTestCase):
         second.read_any_subscription_events.side_effect = stop
         service.create_client.side_effect = [first, second]
         pusher._notify_login_required = mock.AsyncMock()
+        pusher._wait_or_stop = mock.AsyncMock()
         pusher._running = True
-        with mock.patch("muse_bridge.gateway.outbound.asyncio.sleep", new=mock.AsyncMock()):
-            await asyncio.wait_for(pusher._run_loop(), 3)
+        await asyncio.wait_for(pusher._run_loop(), 3)
         service.token_manager.invalidate_mint.assert_called_once_with(first.token, first.notary_token)
         service.token_manager.invalidate.assert_not_called()
         pusher._notify_login_required.assert_not_called()
@@ -469,61 +470,131 @@ class TestOutboundEventDriven(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake_client.subscribe.call_count, 1)
         self.assertEqual(fake_client.get_history.call_count, 1)
 
-    async def test_reconnect_stops_after_max_retries(self):
-        from muse_bridge.muse.client.errors import HandshakeError
-
-        outbound, _, service, _ = self._make_pusher(bind_sid="GLOBAL", reconnect_max_retries=2)
-        from muse_bridge.gateway.muse_events import MuseEventPump
+    async def test_subscription_recovers_and_delivers_to_qq_after_more_than_30_failures(self):
+        outbound, _, service, qq = self._make_pusher(bind_sid="GLOBAL")
         pusher = MuseEventPump(outbound.context.gateway)
         outbound.context.gateway.events = pusher
-        client = mock.MagicMock()
-        client.connect.side_effect = HandshakeError("gateway handshake failed", status=502)
-        service.create_client.return_value = client
+        handshake_failure = mock.MagicMock()
+        handshake_failure.connect.side_effect = HandshakeError("gateway handshake failed: HTTP 502", status=502)
+        subscription_failure = mock.MagicMock()
+        subscription_failure.subscribe.side_effect = SubscribeError("subscribe status 502", status=502)
 
-        sleep_calls = []
+        healthy = mock.MagicMock()
+        user = {"seq": 1, "role": "user", "message_id": "u1"}
+        assistant = {"seq": 2, "role": "assistant", "message_id": "a1", "status": "completed",
+                     "event_name": "message.assistant", "display_text": "Recovered reply"}
+        healthy.get_history.side_effect = [[user], [user, assistant]]
+        events = [{"event": "delta.message_done", "payload": {"session_id": "GLOBAL", "status": "completed"}}]
+
+        def read_events(**kwargs):
+            return events if healthy.read_any_subscription_events.call_count == 1 else []
+
+        healthy.read_any_subscription_events.side_effect = read_events
+        outbound.route_manager.register("u1", "private", "ADMIN", "qq-inbound")
+        service.create_client.side_effect = [handshake_failure] + [subscription_failure] * 35 + [healthy]
+        clock = 0.0
 
         async def fake_sleep(delay):
-            sleep_calls.append(delay)
+            nonlocal clock
+            self.assertTrue(pusher._running)
+            self.assertFalse(pusher._using_push_stream)
+            self.assertEqual(handshake_failure.close.call_count + subscription_failure.close.call_count,
+                             service.create_client.call_count)
+            clock += delay
 
-        with mock.patch("muse_bridge.gateway.outbound.asyncio.sleep", side_effect=fake_sleep):
-            await asyncio.wait_for(pusher.start(), timeout=3.0)
+        pusher._wait_or_stop = mock.AsyncMock(side_effect=fake_sleep)
+        delivered = asyncio.Event()
+        loop = asyncio.get_running_loop()
 
-        # 1 initial attempt + 2 retries = 3 connection attempts; 2 sleeps of 3s; then stops.
-        self.assertEqual(client.connect.call_count, 3)
-        self.assertEqual(sleep_calls, [3.0, 3.0])
-        self.assertFalse(pusher._running)
+        def send_message(*args, **kwargs):
+            loop.call_soon_threadsafe(delivered.set)
+            return 200, b"ok"
 
-    async def test_reconnect_counter_resets_after_healthy_cycle(self):
-        from muse_bridge.muse.client.errors import HandshakeError
+        qq.send_message.side_effect = send_message
+        with (mock.patch("muse_bridge.gateway.outbound.time", wraps=time) as fake_time,
+              self.assertLogs("muse_bridge.gateway.outbound", level="INFO") as logs):
+            fake_time.monotonic.side_effect = lambda: clock
+            task = asyncio.create_task(pusher.start())
+            try:
+                await asyncio.wait_for(delivered.wait(), timeout=3)
+                self.assertTrue(pusher._running)
+                await asyncio.wait_for(pusher._queues[outbound.context].join(), timeout=3)
+            finally:
+                await pusher.stop()
+                await asyncio.wait_for(task, timeout=3)
 
+        self.assertEqual(service.create_client.call_count, 37)
+        self.assertEqual(pusher._wait_or_stop.await_args_list,
+                         [mock.call(delay) for delay in [3, 6, 12, 24, 48] + [60] * 31])
+        healthy.subscribe.assert_called_once_with("GLOBAL")
+        healthy.close.assert_called_once()
+        qq.send_message.assert_called_once()
+        self.assertEqual(qq.send_message.call_args.args[:3], ("private", "ADMIN", "Recovered reply"))
+        self.assertEqual(qq.send_message.call_args.args[5], "qq-inbound")
+        outbound.deduplicator.mark_delivered.assert_called_once_with(["a1"])
+        service.token_manager.invalidate_mint.assert_not_called()
+        service.token_manager.invalidate.assert_not_called()
+        records = [r for r in logs.records if r.getMessage().startswith("Muse 出站监听")]
+        self.assertEqual([r.levelname for r in records], ["WARNING", "ERROR", "ERROR", "INFO"])
+        self.assertIn("连续失败 30 次", records[1].getMessage())
+        self.assertIn("502", records[1].getMessage())
+        self.assertIn("连续失败 35 次", records[2].getMessage())
+        self.assertIn("连续失败 36 次", records[3].getMessage())
+
+    async def test_reconnect_counter_resets_only_after_healthy_read(self):
         outbound, _, service, _ = self._make_pusher(bind_sid="GLOBAL", reconnect_max_retries=1)
-        from muse_bridge.gateway.muse_events import MuseEventPump
         pusher = MuseEventPump(outbound.context.gateway)
         outbound.context.gateway.events = pusher
         failing = mock.MagicMock()
         failing.connect.side_effect = HandshakeError("gateway handshake failed", status=502)
 
+        ack_only = mock.MagicMock()
+        ack_only.get_history.return_value = []
+        ack_only.read_any_subscription_events.side_effect = ConnectionLost("closed after ACK")
+
         healthy = mock.MagicMock()
-        healthy.credentials_current.return_value = True
         healthy.get_history.return_value = []
-        healthy.read_any_subscription_events.side_effect = [
-            [],
-            HandshakeError("dropped after healthy tick", status=502),
-        ]
-
-        # Sequence: fail -> succeed (resets counter) -> drop (1st retry) -> fail (exceeds 1)
-        service.create_client.side_effect = [failing, healthy, failing]
-
-        sleep_calls = []
+        healthy.read_any_subscription_events.side_effect = [[], ConnectionLost("closed after healthy read")]
+        service.create_client.side_effect = [failing, ack_only, healthy]
 
         async def fake_sleep(delay):
-            sleep_calls.append(delay)
+            if service.create_client.call_count == 3:
+                await pusher.stop()
 
-        with mock.patch("muse_bridge.gateway.outbound.asyncio.sleep", side_effect=fake_sleep):
+        pusher._wait_or_stop = mock.AsyncMock(side_effect=fake_sleep)
+        with self.assertLogs("muse_bridge.gateway.outbound", level="INFO") as logs:
             await asyncio.wait_for(pusher.start(), timeout=3.0)
 
-        self.assertEqual(service.create_client.call_count, 3)
-        self.assertEqual(sleep_calls, [3.0, 3.0])
+        self.assertEqual(pusher._wait_or_stop.await_args_list, [mock.call(3), mock.call(6), mock.call(3)])
+        self.assertEqual([r.levelname for r in logs.records], ["INFO", "ERROR", "INFO", "ERROR"])
+        self.assertIn("连续失败 2 次", logs.records[2].getMessage())
+        self.assertFalse(pusher._running)
+
+    async def test_stop_interrupts_reconnect_backoff(self):
+        outbound, _, service, _ = self._make_pusher(bind_sid="GLOBAL", reconnect_max_retries=0)
+        pusher = MuseEventPump(outbound.context.gateway)
+        outbound.context.gateway.events = pusher
+        client = mock.MagicMock()
+        client.subscribe.side_effect = SubscribeError("subscribe status 502", status=502)
+        service.create_client.return_value = client
+        waiting = asyncio.Event()
+        wait_or_stop = pusher._wait_or_stop
+
+        async def long_wait(delay):
+            waiting.set()
+            await wait_or_stop(60)
+
+        pusher._wait_or_stop = long_wait
+        with self.assertLogs("muse_bridge.gateway.outbound", level="ERROR") as logs:
+            task = asyncio.create_task(pusher.start())
+            try:
+                await asyncio.wait_for(waiting.wait(), timeout=3)
+                client.close.assert_called_once()
+            finally:
+                await pusher.stop()
+                await asyncio.wait_for(task, timeout=3)
+        self.assertIn("连续失败 1 次", logs.records[0].getMessage())
+        client.connect.assert_called_once()
         self.assertFalse(pusher._running)
 
     async def test_turn_finished_hook_runs_after_delivery_and_on_root_terminal_abort(self):
@@ -637,9 +708,10 @@ class TestOutboundEventDriven(unittest.IsolatedAsyncioTestCase):
             pusher._running = False
 
         pusher._running = True
-        with mock.patch("muse_bridge.gateway.outbound.asyncio.sleep", side_effect=stop_on_sleep):
-            await asyncio.wait_for(pusher._run_loop(), timeout=3.0)
+        pusher._wait_or_stop = mock.AsyncMock(side_effect=stop_on_sleep)
+        await asyncio.wait_for(pusher._run_loop(), timeout=3.0)
 
+        pusher._wait_or_stop.assert_awaited_once_with(10)
         pusher.on_turns_cleared.assert_awaited_once()
 
 

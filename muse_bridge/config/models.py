@@ -150,6 +150,7 @@ class ConversationConfig:
     catch_up_window_s: int = constants.DEFAULT_CATCH_UP_WINDOW_S
     catch_up_max_messages: int = constants.DEFAULT_CATCH_UP_MAX_MESSAGES
     recheck_sleep_s: int = constants.DEFAULT_RECHECK_SLEEP_S
+    # Legacy key: consecutive failures before escalation, not a retry limit.
     reconnect_max_retries: int = constants.DEFAULT_RECONNECT_MAX_RETRIES
     in_flight_ttl_s: int = constants.DEFAULT_IN_FLIGHT_TTL_S
     processing_ttl_s: int = constants.DEFAULT_PROCESSING_TTL_S

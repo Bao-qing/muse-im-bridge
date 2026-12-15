@@ -489,7 +489,7 @@ CONVERSATION_ADVANCED_SPECS: Tuple[FieldSpec, ...] = (
     FieldSpec("session_hot_window_s", "session_hot_window_s (活跃会话高频窗口秒)", "pos_int", "会话与重试"),
     FieldSpec("session_sweep_s", "session_sweep_s (全量会话巡检周期秒)", "pos_int", "会话与重试"),
     FieldSpec("recheck_sleep_s", "recheck_sleep_s (重检等待秒数)", "pos_int", "会话与重试"),
-    FieldSpec("reconnect_max_retries", "reconnect_max_retries (断线最大重试次数)", "nonneg_int", "会话与重试"),
+    FieldSpec("reconnect_max_retries", "reconnect_max_retries (出站连续失败告警阈值)", "nonneg_int", "会话与重试"),
     FieldSpec("in_flight_ttl_s", "in_flight_ttl_s (在途消息超时秒数)", "pos_int", "会话与重试"),
     FieldSpec("processing_ttl_s", "processing_ttl_s (处理中状态超时秒数)", "pos_int", "会话与重试"),
     FieldSpec("chunk_chars", "chunk_chars (单段文字字符上限)", "pos_int", "分块与媒体限制"),

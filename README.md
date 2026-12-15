@@ -693,6 +693,7 @@ Windows 用户也可直接双击根目录下的 [`start.bat`](start.bat) 启动�
 ### 日志与 JSONL 追踪
 
 - **等级与输出**：支持 `TRACE` / `DEBUG` / `INFO` / `WARNING` / `ERROR` / `CRITICAL` / `OFF`。`console` 控制 stderr 输出，`file` 控制文本日志（设为 `""` 或 `null` 禁用文件写入），按 `max_bytes` × `backup_count` 大小轮转。
+- **Muse 出站监听**：遇到 `502`、断线等故障时保留 Cookie，以 3 秒起步、最长 60 秒的退避间隔持续重连。首次失败记 `WARNING`；连续失败达到 `reconnect_max_retries`（兼容旧配置名，现为告警阈值，默认 30，多渠道取最大值，`0` 表示首次失败就升级）后记 `ERROR`，故障持续时同级告警最多每 5 分钟一次。恢复后记 `INFO` 并重置退避；确认需要重新登录时则等待登录，不按网络故障重试。
 - **JSONL 追踪**：`trace: true` 独立开启结构化追踪文件（`trace_file` 不可与 `file` 同路径，`level: "OFF"` 同时关闭运行日志与追踪），用于串联诊断事件与 HTTP 耗时，不改变任何业务与重试行为。
 - **磁盘与隐私提示**：框架已对认证头、Token、Cookie、密码、验证码与凭证交互进行脱敏，但 `trace` 会产生较大磁盘写入且可能包含普通聊天上下文摘要；**请仅在排障时临时开启，排查完成后及时关闭并清理**，提交 Issue 前务必人工复核。
 

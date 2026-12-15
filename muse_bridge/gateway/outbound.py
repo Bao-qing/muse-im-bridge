@@ -46,6 +46,9 @@ _SANDBOX_MEDIA_RE = re.compile(r"!?\[([^\]]*)\]\(sandbox://([^)]+)\)")
 _WIDGET_RE = re.compile(r"\[\[hatch_widget:[^\]]+\]\]")
 _IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
 _VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v")
+_RECONNECT_INITIAL_S = 3.0
+_RECONNECT_MAX_S = 60.0
+_RECONNECT_ALERT_INTERVAL_S = 300.0
 
 
 def _clean_text(text: str, widgets: Optional[List[dict]] = None) -> str:
@@ -199,6 +202,7 @@ class OutboundDispatcher:
         self.muse_service.interactions.register_namespace(self.platform, self.account_identity(), owner=self)
 
         self._running = False
+        self._stop_event = asyncio.Event()
         self._using_push_stream = False
         self._login_alerted: bool = False
         self._seen_ids: Set[str] = set()
@@ -300,18 +304,31 @@ class OutboundDispatcher:
 
     async def start(self) -> None:
         self._running = True
+        self._stop_event.clear()
         logger.info('Muse event subscription started (shared by all mounted adapters; bound sessions only)')
 
-        while self._running:
+        try:
+            while self._running:
+                try:
+                    await self._run_loop()
+                except Exception as e:
+                    if not self._running:
+                        break
+                    logger.warning('Muse event loop interrupted; restarting in 3s. error=%s', safe_error(e))
+                    await self._wait_or_stop(_RECONNECT_INITIAL_S)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._running = False
+            self._using_push_stream = False
+
+    async def _wait_or_stop(self, delay: float) -> None:
+        if self._running:
             try:
-                await self._run_loop()
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                if not self._running:
-                    break
-                logger.debug('Event stream loop error: %s, reconnecting in 3s...', safe_error(e))
-                await asyncio.sleep(3.0)
+                async with asyncio.timeout(delay):
+                    await self._stop_event.wait()
+            except TimeoutError:
+                pass
 
     async def on_turn_finished(self, session_id: str) -> None:
         """Called when a session's active turn finishes, fails, or pauses for input."""
@@ -321,6 +338,7 @@ class OutboundDispatcher:
 
     async def stop(self) -> None:
         self._running = False
+        self._stop_event.set()
         self._using_push_stream = False
         await self.on_turns_cleared()
 
@@ -626,20 +644,32 @@ class OutboundDispatcher:
         """Pure event-driven loop powered by /聊天/subscribe over persistent Noise WebSocket."""
         loop = asyncio.get_running_loop()
         reconnect_failures = 0
+        reconnect_delay = _RECONNECT_INITIAL_S
+        next_alert_at = 0.0
+        alert_threshold = max(1, self.config.reconnect_max_retries)
+
+        def reset_reconnect_backoff(*, recovered: bool) -> None:
+            nonlocal reconnect_failures, reconnect_delay, next_alert_at
+            if reconnect_failures and recovered:
+                logger.info("Muse 出站监听已恢复（此前连续失败 %d 次）。", reconnect_failures)
+            reconnect_failures = 0
+            reconnect_delay = _RECONNECT_INITIAL_S
+            next_alert_at = 0.0
 
         while self._running:
             if not await asyncio.to_thread(self.muse_service.token_manager.has_credentials):
-                reconnect_failures = 0
+                reset_reconnect_backoff(recovered=False)
                 self._using_push_stream = False
                 await self.on_turns_cleared()
                 if not self._login_alerted:
                     self._login_alerted = True
                     logger.warning('Muse 尚未登录或凭据失效，暂停出站监听，触发回落登录...')
                     await self._notify_login_required()
-                await asyncio.sleep(5.0)
+                await self._wait_or_stop(5.0)
                 continue
 
             client = None
+            retry_in = 0.0
             try:
                 def _connect_client():
                     c = self.muse_service.create_client()
@@ -657,7 +687,7 @@ class OutboundDispatcher:
                 if not hasattr(client, "subscribe"):
                     self._using_push_stream = False
                     await self._run_legacy_poll_once(client)
-                    reconnect_failures = 0
+                    reset_reconnect_backoff(recovered=True)
                     now = time.monotonic()
                     is_hot = any(now < self._hot_until.get(s, 0.0) for s in self.session_mapper.session_ids())
                     sleep_s = 1.0 if is_hot else max(1.0, float(self.config.recheck_sleep_s))
@@ -682,7 +712,7 @@ class OutboundDispatcher:
                         # connection and rebuild only the current bindings.
                         break
                     if not watched:
-                        reconnect_failures = 0
+                        reset_reconnect_backoff(recovered=True)
                         await asyncio.sleep(1.0)
                         continue
 
@@ -729,7 +759,6 @@ class OutboundDispatcher:
                             return out
 
                         setup_results = await loop.run_in_executor(None, _setup_sessions, need_setup)
-                        reconnect_failures = 0
                         for sid, hist, is_init, sub_ok in setup_results:
                             if sub_ok:
                                 subscribed_sids.add(sid)
@@ -738,7 +767,7 @@ class OutboundDispatcher:
 
                     if not subscribed_sids:
                         # All watched sessions are lazy/uncreated (waiting for first user message)
-                        reconnect_failures = 0
+                        reset_reconnect_backoff(recovered=True)
                         await asyncio.sleep(0.5)
                         continue
 
@@ -807,53 +836,53 @@ class OutboundDispatcher:
                         return synced, finished_sids
 
                     synced_batches, finished_sids = await loop.run_in_executor(None, _read_And_sync_events)
-                    reconnect_failures = 0
                     for sid, hist in synced_batches:
                         await self._hydrate_and_dispatch(sid, hist, is_initial_gate=(sid not in self._gated))
                     for sid in finished_sids:
                         await self.on_turn_finished(sid)
+                    # An ACK alone is not recovery: a stream can close before its first read.
+                    reset_reconnect_backoff(recovered=True)
 
-            except asyncio.CancelledError:
-                break
             except Exception as e:
+                self._using_push_stream = False
+                if not self._running:
+                    break
                 if isinstance(e, LoginRequired):
-                    reconnect_failures = 0
-                    self._using_push_stream = False
+                    reset_reconnect_backoff(recovered=False)
                     await self.on_turns_cleared()
                     if not self._login_alerted:
                         self._login_alerted = True
                         logger.warning('Cookie 会话不可用，等待管理员登录。 error=%s', safe_error(e))
                         await self._notify_login_required()
-                    await asyncio.sleep(10.0)
-                    continue
-                if is_runtime_auth_error(e) and client is not None:
-                    await asyncio.to_thread(self.muse_service.token_manager.invalidate_mint, client.token, client.notary_token)
-                reconnect_failures += 1
-                max_retries = self.config.reconnect_max_retries
-                if reconnect_failures > max_retries:
-                    logger.error(
-                        "重新连接失败，连续重连已达上限（%d 次），停止自动重连，保留 Cookie。 error=%s",
-                        max_retries,
-                        safe_error(e),
+                    retry_in = 10.0
+                else:
+                    if is_runtime_auth_error(e) and client is not None:
+                        await asyncio.to_thread(self.muse_service.token_manager.invalidate_mint, client.token, client.notary_token)
+                    reconnect_failures += 1
+                    retry_in = reconnect_delay
+                    reconnect_delay = min(reconnect_delay * 2, _RECONNECT_MAX_S)
+                    now = time.monotonic()
+                    if reconnect_failures >= alert_threshold and now >= next_alert_at:
+                        log_retry = logger.error
+                        next_alert_at = now + _RECONNECT_ALERT_INTERVAL_S
+                    elif reconnect_failures == 1:
+                        log_retry = logger.warning
+                    else:
+                        log_retry = logger.debug
+                    log_retry(
+                        "Muse 出站监听不可用，连续失败 %d 次；保留 Cookie，%g 秒后自动重试。 error=%s",
+                        reconnect_failures, retry_in, safe_error(e),
                     )
-                    self._running = False
-                    self._using_push_stream = False
-                    await self.on_turns_cleared()
-                    break
-                logger.warning(
-                    "重新连接中，保留 Cookie，3 秒后重试（%d/%d）。 error=%s",
-                    reconnect_failures,
-                    max_retries,
-                    safe_error(e),
-                )
-                await asyncio.sleep(3.0)
-                continue
             finally:
+                self._using_push_stream = False
                 if client is not None:
                     try:
                         await loop.run_in_executor(None, client.close)
                     except Exception:
                         pass
+
+            if retry_in:
+                await self._wait_or_stop(retry_in)
 
     async def _run_legacy_poll_once(self, client) -> None:
         """Fallback single tick for test mocks that do not provide `subscribe`."""
