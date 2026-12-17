@@ -1085,7 +1085,8 @@ class OutboundDispatcher:
         for event in ordered:
             role = event.get("role")
             mid = event.get("message_id")
-            seq = event.get("seq", 0)
+            raw_seq = event.get("seq")
+            seq = raw_seq if type(raw_seq) is int else 0
 
             if role == "user":
                 if last_user_mid and last_user_mid != mid:
