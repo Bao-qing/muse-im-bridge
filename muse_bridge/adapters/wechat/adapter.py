@@ -257,9 +257,10 @@ class WeChatAdapter(BaseAdapter):
             self.state.remember_message(user, message.id, token)
             ready.append((message, media))
         # Latest reflects the whole accepted batch; immediate replies use snapshots.
-        for message, media in _order_ready_batch(ready):
+        ordered = _order_ready_batch(ready)
+        for idx, (message, media) in enumerate(ordered):
             user = message.source.sender_id
-            if self.state.message_status(user, message.id) != "accepted":
+            if self.state.message_status(user, message.id) not in {"accepted", "retryable"}:
                 continue
             self._media_descriptors.update(media)
             try:
@@ -268,6 +269,10 @@ class WeChatAdapter(BaseAdapter):
                 result = await self._with_typing(message)
                 if result == "retryable":
                     self.state.retry_message(user, message.id)
+                    for pending_msg, _ in ordered[idx + 1:]:
+                        pending_user = pending_msg.source.sender_id
+                        if self.state.message_status(pending_user, pending_msg.id) == "accepted":
+                            self.state.retry_message(pending_user, pending_msg.id)
                     raise IntakeRetryable("WeChat intake not accepted; cursor retained")
                 self.state.finish_message(user, message.id, "unknown" if result == "unknown" else "handled")
             finally:

@@ -617,10 +617,16 @@ class TestWeChatIntake(unittest.IsolatedAsyncioTestCase):
             adapter, muse, client = make_adapter(root)
             adapter.handle_inbound = mock.AsyncMock(side_effect=["retryable", "handled"])
             with self.assertRaises(IntakeRetryable):
-                await adapter.handle_batch([event("A")])
-            self.assertEqual(adapter.state.message_status("owner", "A"), "accepted")
-            await adapter.handle_batch([event("A")])
-            self.assertEqual(adapter.state.message_status("owner", "A"), "handled")
+                await adapter.handle_batch([event("A"), event("A2")])
+            self.assertEqual(adapter.state.message_status("owner", "A"), "retryable")
+            self.assertEqual(adapter.state.message_status("owner", "A2"), "retryable")
+            # Restarting (running recover_inputs) must NOT drop confirmed retryable or unprocessed batch messages
+            restarted, _, _ = make_adapter(root, WeChatState(root))
+            restarted.handle_inbound = mock.AsyncMock(return_value="handled")
+            await restarted.handle_batch([event("A"), event("A2")])
+            self.assertEqual(restarted.state.message_status("owner", "A"), "handled")
+            self.assertEqual(restarted.state.message_status("owner", "A2"), "handled")
+            self.assertEqual(restarted.handle_inbound.await_count, 2)
         for error in (TimeoutError("unconfirmed"), RuntimeError("status 404: session not found")):
             with self.subTest(error=error), tempfile.TemporaryDirectory() as root:
                 adapter, muse, client = make_adapter(root)
