@@ -214,11 +214,12 @@ class ChatInteractions:
 
             # Only this chat's foreground approval gate owns ordinary input.
             # Pushing or listing background/other-session cards never enters it.
-            if self.pending(session_id):
+            queue = self.approval_queue(session_id)
+            if queue:
                 reply = APPROVAL_REPLY.fullmatch(content.strip())
                 if reply:
                     number = reply.group(1) or reply.group(3)
-                    head = self.approval_queue(session_id)[0]
+                    head = queue[0]
                     suffix = " 全部" if reply.group(2) or reply.group(3) else ""
                     await self.handle_approval(owner, "/审批", f"{head.id} {number}{suffix}",
                                                session_id, msg_id, is_admin)
@@ -311,7 +312,7 @@ class ChatInteractions:
         if head and snapshot is not None and snapshot[0] != head.context.get("fingerprint"):
             await self.display_approval(owner, head, msg_id, prefix="审批内容已变化，请按新卡重新选择。\n\n")
             return
-        if not shown or shown[0][0] != head.id:
+        if head is None or not shown or shown[0][0] != head.id:
             if head:
                 await self.display_approval(owner, head, msg_id, prefix="请先查看当前审批卡，再批量选择。\n\n")
             else:
