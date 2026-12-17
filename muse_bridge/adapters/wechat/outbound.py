@@ -58,9 +58,10 @@ class WeChatSenderTransport:
                         for mid in sent_ids if mid is not None and str(mid)]
             if ok:
                 return DeliveryResult(DeliveryStatus.CONFIRMED, receipts)
+            reason = self.sender.pop_failure_reason(envelope.delivery_id) if hasattr(self.sender, "pop_failure_reason") else ""
             states = self._part_statuses(envelope, text)
             if states is None or any(status in {"sending", "unknown"} for status in states):
                 return DeliveryResult(DeliveryStatus.UNKNOWN, receipts, "WeChat send outcome unknown; replay suppressed")
             if receipts or "confirmed" in states:
-                return DeliveryResult(DeliveryStatus.PARTIAL, receipts, "WeChat delivery partially completed")
-            return DeliveryResult(DeliveryStatus.REJECTED, reason="WeChat delivery refused or not prepared")
+                return DeliveryResult(DeliveryStatus.PARTIAL, receipts, reason or "WeChat delivery partially completed")
+            return DeliveryResult(DeliveryStatus.REJECTED, reason=reason or "WeChat delivery refused or not prepared")

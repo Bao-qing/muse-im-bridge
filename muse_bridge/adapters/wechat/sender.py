@@ -19,6 +19,10 @@ class WeChatSender:
         self.client, self.state, self.config, self.media = client, state, config, media
         self.context_lookup = context_lookup or state.context
         self._locks = {}
+        self._last_failure_reasons = {}
+
+    def pop_failure_reason(self, logical_id: str) -> str:
+        return self._last_failure_reasons.pop(logical_id, "")
 
     def chunks(self, text):
         if not text:
@@ -30,12 +34,24 @@ class WeChatSender:
             result.extend(chunk[i:i + limit] for i in range(0, len(chunk), limit))
         return result
 
-    async def _bytes(self, descriptor, cap):
+    async def _bytes(self, descriptor, cap, kind="file"):
+        known_size = descriptor.get("oversize_bytes")
+        if descriptor.get("oversize_exceeded") or (type(known_size) is int and known_size > cap):
+            if type(known_size) is int and known_size > cap:
+                raise _MediaOversizeError(f"WeChat {kind} exceeds upload limit ({known_size} > {cap} bytes)")
+            raise _MediaOversizeError(f"WeChat {kind} exceeds upload limit (>{cap} bytes)")
         data = descriptor.get("data")
         if data is None and descriptor.get("url"):
-            data = await self.client.download_public(descriptor["url"], cap)
-        if not isinstance(data, bytes) or len(data) > cap:
-            raise ValueError("WeChat outgoing media is missing or exceeds the configured limit")
+            try:
+                data = await self.client.download_public(descriptor["url"], cap)
+            except Exception as exc:
+                if "exceeds byte limit" in str(exc).lower():
+                    raise _MediaOversizeError(f"WeChat {kind} exceeds upload limit (>{cap} bytes)") from None
+                raise
+        if isinstance(data, bytes) and len(data) > cap:
+            raise _MediaOversizeError(f"WeChat {kind} exceeds upload limit ({len(data)} > {cap} bytes)")
+        if not isinstance(data, bytes):
+            raise ValueError("WeChat outgoing media is missing or invalid")
         return data
 
     async def send(self, user_id, text="", *, images=(), files=(), videos=(), purpose="proactive",
@@ -63,6 +79,8 @@ class WeChatSender:
         if not parts:
             return False, []
         sent_ids = []
+        oversize_failures = []
+        self._last_failure_reasons.pop(logical_id, None)
         async with self._locks.setdefault(user_id, asyncio.Lock()):
             context = self.context_lookup(user_id, msg_id if purpose == "reply" else None)
             if not context:
@@ -81,8 +99,12 @@ class WeChatSender:
                         item = {"type": 1, "text_item": {"text": content}}
                     else:
                         descriptor, cap = content
-                        data = await self._bytes(descriptor, cap)
+                        data = await self._bytes(descriptor, cap, kind=kind)
                         item = await self.media.upload(data, user_id, kind, filename)
+                except _MediaOversizeError as exc:
+                    logger.warning("WeChat media skipped (oversize): %s", exc)
+                    oversize_failures.append(str(exc))
+                    continue
                 except Exception as exc:
                     logger.warning("WeChat media preparation failed: %s", safe_error(exc))
                     return False, sent_ids
@@ -109,4 +131,11 @@ class WeChatSender:
                         sent_mid = str(sent_mid)
                     if isinstance(sent_mid, str) and sent_mid:
                         sent_ids.append(sent_mid)
+        if oversize_failures:
+            self._last_failure_reasons[logical_id] = "; ".join(oversize_failures)
+            return False, sent_ids
         return True, sent_ids
+
+
+class _MediaOversizeError(ValueError):
+    """Deterministic media limit violation; skip this item and deliver remaining parts."""
