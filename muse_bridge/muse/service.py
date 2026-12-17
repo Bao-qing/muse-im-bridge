@@ -335,11 +335,12 @@ class MuseService:
                 client.connect()
                 for p in paths:
                     try:
-                        data = client.read_file(p)
-                        if data and len(data) <= cap:
-                            out[p] = data
+                        if hasattr(client, "read_file_bounded"):
+                            data, _, exceeded = client.read_file_bounded(p, cap)
+                            out[p] = None if exceeded or not data else data
                         else:
-                            out[p] = None
+                            data = client.read_file(p)
+                            out[p] = data if data and len(data) <= cap else None
                     except Exception:
                         out[p] = None
         except Exception:
