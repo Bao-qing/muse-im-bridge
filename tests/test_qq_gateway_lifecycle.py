@@ -29,3 +29,72 @@ class QQGatewayLifecycleCase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(gateway._running)
         socket.close.assert_awaited_once()
         client.get_gateway_url.assert_called_once()
+
+    async def test_qq_websocket_parses_initial_leftover_handles_ssl_want_write_and_unblocks_recv_on_close(self):
+        import ssl
+        from muse_bridge.adapters.qq.ws_transport import QQWSClosed, QQWebSocket
+
+        def server_text_frame(text: str) -> bytes:
+            data = text.encode("utf-8")
+            return bytes([0x81, len(data)]) + data
+
+        class FakeNonBlockingSSLSock:
+            def __init__(self):
+                self.sent = bytearray()
+                self.send_attempts = 0
+                self.closed = False
+                self._pending_chunks = [server_text_frame('{"op":11}')]
+
+            def setblocking(self, flag):
+                pass
+
+            def pending(self):
+                return len(self._pending_chunks[0]) if self._pending_chunks else 0
+
+            def recv(self, n):
+                if self._pending_chunks:
+                    return self._pending_chunks.pop(0)
+                raise ssl.SSLWantReadError()
+
+            def send(self, data):
+                self.send_attempts += 1
+                if self.send_attempts == 1:
+                    raise ssl.SSLWantWriteError()
+                part = bytes(data[:3])
+                self.sent.extend(part)
+                return len(part)
+
+            def close(self):
+                self.closed = True
+
+        sock = FakeNonBlockingSSLSock()
+        loop = asyncio.get_running_loop()
+
+        def fake_select(rlist, wlist, xlist, timeout):
+            # Never report readable from OS select; initial_buf & ssl.pending() must still be parsed!
+            return ([], list(wlist), [])
+
+        with patch("muse_bridge.adapters.qq.ws_transport.select.select", side_effect=fake_select):
+            ws = QQWebSocket(sock, server_text_frame('{"op":10}'), loop)
+            try:
+                first = await asyncio.wait_for(ws.recv(), 2.0)
+                second = await asyncio.wait_for(ws.recv(), 2.0)
+                self.assertEqual(first, '{"op":10}')
+                self.assertEqual(second, '{"op":11}')
+
+                await ws.send_text('{"op":1}')
+                deadline = loop.time() + 2.0
+                while len(sock.sent) < 10 and loop.time() < deadline:
+                    await asyncio.sleep(0.01)
+                self.assertGreaterEqual(len(sock.sent), 10)
+                self.assertGreaterEqual(sock.send_attempts, 2)
+
+                recv_task = asyncio.create_task(ws.recv())
+                await asyncio.sleep(0.01)
+                await ws.close()
+                with self.assertRaises(QQWSClosed):
+                    await asyncio.wait_for(recv_task, 2.0)
+            finally:
+                await ws.close()
+                ws._thread.join(timeout=2.0)
+        self.assertTrue(sock.closed)
