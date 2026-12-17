@@ -230,7 +230,9 @@ def main(argv=None) -> int:
     try:
         loop.run_until_complete(main_task)
     except (KeyboardInterrupt, asyncio.CancelledError):
-        pass
+        if not main_task.done():
+            main_task.cancel()
+            loop.run_until_complete(asyncio.gather(main_task, return_exceptions=True))
     finally:
         loop.run_until_complete(engine.stop())
         pending = [task for task in asyncio.all_tasks(loop) if not task.done()]

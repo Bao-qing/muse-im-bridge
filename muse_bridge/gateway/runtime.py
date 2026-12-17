@@ -331,20 +331,26 @@ class UnifiedGateway:
 
     async def start(self):
         self._running = True
-        for adapter in self.adapters.values():
-            if adapter.is_enabled:
-                await adapter.prepare()
         try:
+            for adapter in self.adapters.values():
+                if adapter.is_enabled:
+                    await adapter.prepare()
+            if self._stopping or not self._running:
+                return
             try:
                 ready = await asyncio.to_thread(self.muse_service.verify_connection)
             except Exception as exc:
                 ready = False
                 logger.warning("Muse connection pending; preserving cookies. error=%s", safe_error(exc))
+            if self._stopping or not self._running:
+                return
             if ready:
                 try:
                     await self.muse_service.interaction_protocol.reconcile()
                 except Exception as exc:
                     logger.warning("Approval synchronization pending. error=%s", safe_error(exc))
+            if self._stopping or not self._running:
+                return
             tasks = [self._spawn(a.start()) for a in self.adapters.values() if a.is_enabled]
             tasks += [self._spawn(self._run_events()), self._spawn(
                 self.muse_service.interaction_protocol.run(self.notify_interaction, lambda: self._running))]
