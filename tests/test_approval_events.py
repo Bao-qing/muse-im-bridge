@@ -343,6 +343,27 @@ class AsyncTests(Fixture, unittest.IsolatedAsyncioTestCase):
         await self.p._run_updates(AsyncMock(), lambda: next(running), asyncio.Event())
         self.p.reconcile.assert_awaited_once()
 
+    def test_wake_ignores_closed_loop_and_stream_finally_always_closes_client(self):
+        from muse_bridge.muse.approval_stream import ApprovalEventStream
+
+        self.p._wake_callback = MagicMock(side_effect=RuntimeError("Event loop is closed"))
+        self.p._wake()  # Must not raise
+
+        stream = ApprovalEventStream(self.p)
+        fake_client = MagicMock()
+        fake_client.connect.side_effect = RuntimeError("boom")
+        self.p.service.token_manager.has_credentials = MagicMock(return_value=True)
+        self.p.service.create_client = MagicMock(return_value=fake_client)
+
+        def fail_end(gen):
+            stream.stop.set()
+            raise RuntimeError("end_approval_stream failed")
+
+        self.p.end_approval_stream = fail_end
+        with self.assertRaises(RuntimeError):
+            stream.run()
+        fake_client.close.assert_called_once()
+
 
 class SubscriptionEndTests(unittest.TestCase):
     def test_final_chunk_event_is_delivered_once_then_connection_lost(self):

@@ -567,8 +567,10 @@ class MuseInteractions:
         return item
 
     def _wake(self):
-        if self._wake_callback is not None:
-            self._wake_callback()
+        cb = self._wake_callback
+        if cb is not None:
+            with contextlib.suppress(RuntimeError):
+                cb()
 
     def invalidate_approval_state(self):
         with self._state_lock:
@@ -1003,8 +1005,20 @@ class MuseInteractions:
             if reconciliation is not None:
                 # to_thread cancellation cannot cancel a synchronous RPC. Drain
                 # it before closing the protocol rather than leaking a worker.
-                with contextlib.suppress(Exception):
-                    await asyncio.shield(reconciliation)
+                await self._drain_task(reconciliation)
+
+    @staticmethod
+    async def _drain_task(task):
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def run(self, notify, running):
         """Stream-driven updates plus startup/recovery/periodic Sentinel reads."""
@@ -1022,6 +1036,6 @@ class MuseInteractions:
             # Do not cancel to_thread and abandon a live socket. The owner
             # thread closes its client after its bounded read/connect returns.
             try:
-                await asyncio.shield(listener)
+                await self._drain_task(listener)
             finally:
                 self._wake_callback = None
