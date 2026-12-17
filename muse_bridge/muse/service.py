@@ -114,7 +114,18 @@ class MuseService:
                     self.token_manager.invalidate_mint(client.token, client.notary_token)
                 raise
 
+        orig_subscribe = client.subscribe
+
+        def subscribe_with_auth_check(*args, **kwargs):
+            try:
+                return orig_subscribe(*args, **kwargs)
+            except Exception as exc:
+                if is_runtime_auth_error(exc):
+                    self.token_manager.invalidate_mint(client.token, client.notary_token)
+                raise
+
         client.request = request_without_replay
+        client.subscribe = subscribe_with_auth_check
         client.connect = connect_with_retry
         client.credentials_current = lambda: self.token_manager.credentials_current(client.token, client.notary_token, client.vm_id)
         return client
