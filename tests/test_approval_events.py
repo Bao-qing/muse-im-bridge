@@ -364,6 +364,28 @@ class AsyncTests(Fixture, unittest.IsolatedAsyncioTestCase):
             stream.run()
         fake_client.close.assert_called_once()
 
+    def test_fetch_approvals_404_on_vanished_approval_resolves_instead_of_looping(self):
+        from muse_bridge.muse.client.errors import RPCError
+
+        self.p.manager.managed_sessions.add("s1")
+        item = self.p.upsert_approval(row("apr-vanished", "s1"))
+        self.assertIsNotNone(item)
+        self.assertEqual(len(self.p.manager.pending_approvals()), 1)
+
+        def fake_request(method, path, body=None):
+            if path == "/approvals":
+                return {"pending": [], "recent": []}
+            if path == "/approvals/apr-vanished":
+                raise RPCError("GET", path, 404, b"not found")
+            raise AssertionError(f"unexpected {method} {path}")
+
+        self.p.request = fake_request
+        pending = self.p.fetch_approvals()
+        self.assertEqual(pending, [])
+        self.assertTrue(self.p.manager.approvals_ready)
+        self.assertTrue(item.terminal)
+        self.assertEqual(item.state, "timed_out")
+
 
 class SubscriptionEndTests(unittest.TestCase):
     def test_final_chunk_event_is_delivered_once_then_connection_lost(self):

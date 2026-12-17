@@ -700,16 +700,35 @@ class MuseInteractions:
                     with self._state_lock:
                         if version == self._state_version and sid:
                             self.upsert_approval(row)
-                    result = self.request("GET", f"/approvals/{quote(row['approval_id'], safe='')}")
+                    try:
+                        result = self.request("GET", f"/approvals/{quote(row['approval_id'], safe='')}")
+                    except RPCError as exc:
+                        if exc.status == 404:
+                            logger.warning("Approval disappeared on detail fetch (404); marking timed_out. approval_id=%s",
+                                           row["approval_id"])
+                            recent = [*recent, {**copy.deepcopy(row), "status": "timed_out"}]
+                            continue
+                        raise
                     full = self.merge_approval(row, result.get("approval", result))
                     if full.get("status") == "pending":
                         merged.append(full)
                     else:
                         recent = [*recent, full]
-                for item in self.manager.pending_approvals():
+                with self._state_lock:
+                    local_pending = list(self.manager.pending_approvals())
+                for item in local_pending:
                     if item.remote_id not in active:
-                        result = self.request("GET", f"/approvals/{quote(item.remote_id, safe='')}")
-                        row = result.get("approval", result)
+                        existing = item.context.get("approval") or {"approval_id": item.remote_id}
+                        try:
+                            result = self.request("GET", f"/approvals/{quote(item.remote_id, safe='')}")
+                        except RPCError as exc:
+                            if exc.status == 404:
+                                logger.warning("Pending approval vanished on server (404); marking timed_out. approval_id=%s",
+                                               item.remote_id)
+                                recent = [*recent, {**copy.deepcopy(existing), "approval_id": item.remote_id, "status": "timed_out"}]
+                                continue
+                            raise
+                        row = self.merge_approval(existing, result.get("approval", result))
                         if row.get("status") == "pending":
                             merged.append(row)
                         else:
