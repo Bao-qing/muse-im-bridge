@@ -714,6 +714,33 @@ class TestOutboundEventDriven(unittest.IsolatedAsyncioTestCase):
         pusher._wait_or_stop.assert_awaited_once_with(10)
         pusher.on_turns_cleared.assert_awaited_once()
 
+    async def test_processing_message_not_permanently_added_to_seen_ids(self):
+        from muse_bridge.core.deduplicator import MessageDeduplicator
+
+        sid = "sid-processing"
+        pusher, _, _, qq_client = self._make_pusher(bind_sid=sid)
+        pusher.deduplicator = MessageDeduplicator(None)
+        pusher._gated.add(sid)
+        event = {
+            "role": "assistant",
+            "event_name": "message.assistant",
+            "message_id": "mid-proc-1",
+            "seq": 10,
+            "display_text": "hello after rollback",
+            "payload": {"status": "completed"},
+        }
+        # Simulate an in-flight / crashed processing entry that later rolls back
+        pusher.deduplicator.mark_processing(["mid-proc-1"])
+        await pusher._scan_and_dispatch([event], sid)
+        self.assertNotIn("mid-proc-1", pusher._seen_ids)
+        qq_client.send_message.assert_not_called()
+
+        # After rollback_processing, the next scan must deliver the message
+        pusher.deduplicator.rollback_processing(["mid-proc-1"])
+        await pusher._scan_and_dispatch([event], sid)
+        self.assertIn("mid-proc-1", pusher._seen_ids)
+        qq_client.send_message.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

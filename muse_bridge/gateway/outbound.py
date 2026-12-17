@@ -1036,8 +1036,10 @@ class OutboundDispatcher:
             if not mid or mid in self._seen_ids:
                 continue
 
-            if self.deduplicator.is_delivered(mid) or self.deduplicator.is_processing(mid):
+            if self.deduplicator.is_delivered(mid):
                 self._seen_ids.add(mid)
+                continue
+            if self.deduplicator.is_processing(mid):
                 continue
 
             # Assistant message or presentation event
