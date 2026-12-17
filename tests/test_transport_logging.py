@@ -505,7 +505,7 @@ class SocketLoggingTests(unittest.TestCase):
             connect.assert_called_once_with(("gateway.test", 443), timeout=20)
             sock.recv.assert_called_once_with(4096)
             sock.sendall.assert_called_once()
-            sock.close.assert_not_called()
+            sock.close.assert_called_once_with()
             self.assertNotIn("private-reason", json.dumps(cap.events))
             self.assertNotIn("private-body", json.dumps(cap.events))
             if enabled:
@@ -521,6 +521,8 @@ class SocketLoggingTests(unittest.TestCase):
         for enabled in (False, True):
             ws = object.__new__(transport.QQWebSocket)
             sock = Mock()
+            sock.pending.return_value = 0
+            sock.send.side_effect = len
             sock.recv.return_value = incoming
             ws._connection_id = "frame-connection"
             ws._sock = sock
@@ -537,7 +539,7 @@ class SocketLoggingTests(unittest.TestCase):
             select_.assert_called_once_with([sock], [sock], [], 0.5)
             sock.setblocking.assert_called_once_with(False)
             sock.recv.assert_called_once_with(65536)
-            sock.sendall.assert_called_once_with(b'\x81\x80mask')
+            sock.send.assert_called_once_with(b'\x81\x80mask')
             sock.close.assert_called_once_with()
             random.assert_called_once_with(4)
             items = [ws._recv_q.get_nowait() for _ in range(3)]

@@ -286,7 +286,7 @@ class QQWebSocket:
                               opcode=data[0] & 0x0F if data else None, wire_length=len(data))
                     pending_send.extend(data)
                 try:
-                    sent = sock.send(pending_send)
+                    sent = sock.send(bytes(pending_send))
                 except (BlockingIOError, ssl.SSLWantWriteError):
                     return True
                 except ssl.SSLWantReadError:
@@ -309,14 +309,16 @@ class QQWebSocket:
 
             while not self._closed.is_set():
                 has_send = bool(pending_send) or not self._send_q.empty()
-                has_ssl_pending = bool(getattr(sock, "pending", lambda: 0)())
+                pending_fn = getattr(sock, "pending", None)
+                pending_val = pending_fn() if callable(pending_fn) else 0
+                has_ssl_pending = type(pending_val) is int and pending_val > 0
                 if has_ssl_pending:
                     r, w = [sock], ([sock] if has_send and not want_read_for_write else [])
                 else:
                     try:
                         rlist = [sock]
                         wlist = [sock] if (has_send and not want_read_for_write) or want_write_for_read else []
-                        r, w, _ = select.select(rlist, wlist, [], 0.2)
+                        r, w, _ = select.select(rlist, wlist, [], 0.5)
                     except Exception as e:
                         if self._closed.is_set():
                             break
@@ -350,13 +352,15 @@ class QQWebSocket:
                         buf.extend(chunk)
                         if not _parse_frames():
                             return
-                        if not getattr(sock, "pending", lambda: 0)():
+                        p_after = pending_fn() if callable(pending_fn) else 0
+                        if not (type(p_after) is int and p_after > 0):
                             break
         finally:
-            try:
-                sock.close()
-            except Exception:
-                pass
+            if not self._closed.is_set():
+                try:
+                    sock.close()
+                except Exception:
+                    pass
 
     def _put_recv(self, item) -> None:
         try:
@@ -391,6 +395,10 @@ class QQWebSocket:
     async def close(self):
         _trace_ws("close", self._connection_id)
         if not self._closed.is_set():
+            try:
+                self._send_q.put(_build_frame(0x8, b""))
+            except Exception:
+                pass
             self._close_reason = "closed by client"
             self._closed.set()
             try:
