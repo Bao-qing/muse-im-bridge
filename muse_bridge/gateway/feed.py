@@ -205,14 +205,29 @@ class GatewayFeedCoordinator:
             return 0
         async with self._lock:
             resolved_targets = []
+            first_error: Exception | None = None
             for plan in plans:
-                ctx = await self._ensure_context(plan.adapter)
-                recipient = None
-                if plan.mode == "chat":
-                    recipient = ctx.notification_target()
-                    if not recipient:
-                        raise ValueError(f"Adapter {ctx.name} has no notification recipient for chat feed")
-                resolved_targets.append((plan, ctx, recipient))
+                try:
+                    ctx = await self._ensure_context(plan.adapter)
+                    recipient = None
+                    if plan.mode == "chat":
+                        recipient = ctx.notification_target()
+                        if not recipient:
+                            raise ValueError(f"Adapter {ctx.name} has no notification recipient for chat feed")
+                    resolved_targets.append((plan, ctx, recipient))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+                    if len(plans) > 1:
+                        logger.warning("Feed target %s (%s) unavailable: %s",
+                                       plan.adapter.name, plan.mode, safe_error(exc))
+
+            if not resolved_targets:
+                if first_error is not None:
+                    raise first_error
+                return 0
 
             max_scan = max(plan.scan_limit for plan, _, _ in resolved_targets)
             page = await asyncio.to_thread(self.muse_service.list_feed, max_scan)
@@ -221,7 +236,6 @@ class GatewayFeedCoordinator:
 
             image_cache: dict[tuple[str, int], list[str]] = {}
             total_published = 0
-            first_error: Exception | None = None
 
             for plan, ctx, recipient in resolved_targets:
                 if self._stop.is_set():
@@ -234,7 +248,7 @@ class GatewayFeedCoordinator:
                 except Exception as exc:
                     if first_error is None:
                         first_error = exc
-                    if len(resolved_targets) > 1:
+                    if len(plans) > 1:
                         logger.warning("Feed target %s (%s) failed: %s", ctx.name, plan.mode, safe_error(exc))
 
             if first_error is not None:
@@ -297,8 +311,6 @@ class GatewayFeedCoordinator:
             attempts[post.id] = now
             # Persistence failure MUST prevent this send.
             await asyncio.to_thread(self._save, state_path, state)
-            if self._stop.is_set():
-                break
 
             if plan.mode == "native":
                 result = await ctx.adapter.publish_feed(
