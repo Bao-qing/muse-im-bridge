@@ -816,6 +816,32 @@ class UnifiedGatewayCase(unittest.IsolatedAsyncioTestCase):
         ctx2.outbound_pusher._gated.add("sid-shared")
         self.assertFalse(pump._needs_session_gate("sid-shared"))
 
+    async def test_first_message_holds_new_session_lock_until_route_registered(self):
+        import threading
+
+        driver, ctx = self.driver("qq", "acc1")
+        post_started = threading.Event()
+        release_post = threading.Event()
+        seen_locked = []
+
+        def slow_post(sid, *args, **kwargs):
+            seen_locked.append(self.gateway.session_lock(sid).locked())
+            post_started.set()
+            release_post.wait(timeout=5.0)
+            return "user-mid-1"
+
+        self.service.post_message = MagicMock(side_effect=slow_post)
+        task = asyncio.create_task(driver.emit(self.message(mid="in-1", text="hi first")))
+        await asyncio.to_thread(post_started.wait, 5.0)
+        new_sid = ctx.session_mapper.current("private", "u")
+        self.assertTrue(new_sid)
+        self.assertTrue(self.gateway.session_lock(new_sid).locked())
+        self.assertEqual(seen_locked, [True])
+        release_post.set()
+        result = await asyncio.wait_for(task, 5)
+        self.assertEqual(result, "handled")
+        self.assertFalse(self.gateway.session_lock(new_sid).locked())
+
     def test_platform_modules_do_not_import_business_services(self):
         root = Path(__file__).resolve().parents[1] / "muse_bridge" / "adapters"
         for py_file in root.rglob("*.py"):

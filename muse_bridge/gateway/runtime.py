@@ -10,6 +10,7 @@ import threading
 from pathlib import Path
 
 from ..config.models import ChatConfig, GatewayConfig
+from ..core.commands import CommandHandler
 from ..core.identity import ChannelKey
 from ..core.state_file import atomic_json_write
 from ..muse.interactions import LOGIN_RELOGIN_NOTICE
@@ -159,12 +160,14 @@ class UnifiedGateway:
                     and ctx.can_manage(message.source.sender_id) and self.muse_service.config.session_id):
                 sid = self.muse_service.config.session_id
                 ctx.session_mapper.bind(key.kind, key.target, sid)
+            parsed_cmd = CommandHandler.parse_command((message.text or "").strip())
+            is_switch_cmd = parsed_cmd is not None and parsed_cmd[0] == "switch"
             try:
-                if sid:
+                if sid and not is_switch_cmd:
                     async with self.session_lock(sid):
-                        result = await self.pipeline.handle_inbound(ctx, message)
+                        result = await self.pipeline.handle_inbound(ctx, message, locked_sid=sid)
                 else:
-                    result = await self.pipeline.handle_inbound(ctx, message)
+                    result = await self.pipeline.handle_inbound(ctx, message, locked_sid=None)
             except asyncio.CancelledError:
                 raise
             if result == "retryable":
