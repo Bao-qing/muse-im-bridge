@@ -17,7 +17,7 @@ from ..muse.interactions import LOGIN_RELOGIN_NOTICE
 from ..observability import get_logger, safe_error
 from .chat import ChannelContext
 from .feed import GatewayFeedCoordinator
-from .inbound import InboundPipeline
+from .inbound import InboundPipeline, _HELD_SESSION_LOCK
 from .muse_events import MuseEventPump
 
 logger = get_logger(__name__)
@@ -165,9 +165,13 @@ class UnifiedGateway:
             try:
                 if sid and not is_switch_cmd:
                     async with self.session_lock(sid):
-                        result = await self.pipeline.handle_inbound(ctx, message, locked_sid=sid)
+                        token = _HELD_SESSION_LOCK.set(sid)
+                        try:
+                            result = await self.pipeline.handle_inbound(ctx, message)
+                        finally:
+                            _HELD_SESSION_LOCK.reset(token)
                 else:
-                    result = await self.pipeline.handle_inbound(ctx, message, locked_sid=None)
+                    result = await self.pipeline.handle_inbound(ctx, message)
             except asyncio.CancelledError:
                 raise
             if result == "retryable":

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 
 from ..config.models import ChatConfig
@@ -18,18 +19,28 @@ logger = get_logger(__name__)
 ADMIN_COMMANDS = frozenset({"login", "switch", "delete", "rename", "archive", "unarchive", "new"})
 
 
+_HELD_SESSION_LOCK: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_held_session_lock_sid", default=None
+)
+
+
 @contextlib.asynccontextmanager
-async def _session_guard(ctx, session_id: str, held_sid: str | None):
+async def _session_guard(ctx, session_id: str):
     gateway = getattr(ctx, "gateway", None)
+    held_sid = _HELD_SESSION_LOCK.get()
     if session_id and session_id != held_sid and gateway is not None:
         async with gateway.session_lock(session_id):
-            yield
+            token = _HELD_SESSION_LOCK.set(session_id)
+            try:
+                yield
+            finally:
+                _HELD_SESSION_LOCK.reset(token)
     else:
         yield
 
 
 class InboundPipeline:
-    async def handle_inbound(self, ctx, msg: InboundMessage, *, locked_sid: str | None = None) -> str:
+    async def handle_inbound(self, ctx, msg: InboundMessage) -> str:
         """Process one parsed chat message (ids already validated, mentions stripped)."""
         kind = msg.source.chat_type
         target = msg.source.target_id
@@ -94,7 +105,7 @@ class InboundPipeline:
         # 1. Local Slash Commands
         parsed = CommandHandler.parse_command(content)
         if parsed is not None:
-            await self._run_command(ctx, parsed, target_type, target_id, msg_id, can_manage, locked_sid=locked_sid)
+            await self._run_command(ctx, parsed, target_type, target_id, msg_id, can_manage)
             return "handled"
 
         # Muse understands its native English commands, not their Chinese labels.
@@ -122,7 +133,6 @@ class InboundPipeline:
         try:
             return await self._forward(
                 ctx, target_type, target_id, content, attachments, msg_id, can_manage, references, event,
-                locked_sid=locked_sid,
             )
         finally:
             # /stop is a native Muse command, not a local CommandHandler action.
@@ -184,7 +194,7 @@ class InboundPipeline:
                     message_id=muse_mid, target_type=kind, target_id=target)
         return "handled"
 
-    async def _run_command(self, ctx, parsed, target_type, target_id, msg_id, can_manage, *, locked_sid: str | None = None) -> None:
+    async def _run_command(self, ctx, parsed, target_type, target_id, msg_id, can_manage) -> None:
         cmd_name, cmd_args = parsed
 
         # Check admin-only permission switch
@@ -220,7 +230,7 @@ class InboundPipeline:
             if cmd_name in {"stop", "delete", "archive"} or new_sid != chat_session_id:
                 await ctx.adapter.activity(target_id, chat_session_id, "finished", kind=target_type)
             if new_sid != chat_session_id:
-                async with _session_guard(ctx, new_sid, locked_sid):
+                async with _session_guard(ctx, new_sid):
                     ctx.session_mapper.bind(target_type, target_id, new_sid)
                     if cmd_name == "new":
                         ctx.outbound_pusher.track_session(new_sid, fresh=True)
@@ -250,7 +260,7 @@ class InboundPipeline:
         # Reply command output directly
         await ctx.send_command_output(target_type, target_id, reply, msg_id)
 
-    async def _forward(self, ctx, target_type, target_id, content, attachments, msg_id, can_manage, references=(), event=None, *, locked_sid: str | None = None) -> str:
+    async def _forward(self, ctx, target_type, target_id, content, attachments, msg_id, can_manage, references=(), event=None) -> str:
         """handled: consumed; unknown: POST may have run; retryable: no POST attempted."""
         post_started = False
         turn_tracked = False
@@ -289,7 +299,7 @@ class InboundPipeline:
 
                 # Resolve which Muse session this chat talks to
                 session_id, created = ctx.session_mapper.resolve(target_type, target_id)
-                async with _session_guard(ctx, session_id, locked_sid):
+                async with _session_guard(ctx, session_id):
                     if created:
                         ctx.outbound_pusher.track_session(session_id, fresh=True)
                         logger.info('New isolated Muse session %s for %s:%s', session_id, target_type, target_id)
@@ -347,7 +357,7 @@ class InboundPipeline:
                     # A failed recovery POST is never replayed again.
                     try:
                         new_sid = ctx.session_mapper.new_session(target_type, target_id)
-                        async with _session_guard(ctx, new_sid, locked_sid):
+                        async with _session_guard(ctx, new_sid):
                             ctx.outbound_pusher.track_session(new_sid, fresh=True)
                             sent_mid = await asyncio.to_thread(
                                 ctx.muse_service.post_message, new_sid, content, attachments,
