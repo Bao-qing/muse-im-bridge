@@ -266,6 +266,33 @@ class MuseClientDisconnectTests(unittest.TestCase):
         self.assertEqual(turn.text, "ok")
         self.assertEqual(len(connect_calls), 2)
 
+    def test_ssl_error_raises_connection_lost_instead_of_busy_spinning(self):
+        import ssl
+        from muse_bridge.muse.client.client import MuseClient
+        from muse_bridge.muse.client.errors import ConnectionLost
+
+        client = MuseClient("tok", "notary", "vm-1")
+        bad_ws = unittest.mock.MagicMock()
+        bad_ws.recv.side_effect = ssl.SSLEOFError("unexpected eof")
+        client._ws = bad_ws
+        client._recv_cs = unittest.mock.MagicMock()
+
+        with self.assertRaises(ConnectionLost):
+            client._read_stream_to_end(1, timeout=5.0)
+        self.assertEqual(bad_ws.recv.call_count, 1)
+        self.assertIsNone(client._ws)
+
+        bad_ws2 = unittest.mock.MagicMock()
+        bad_ws2.send.return_value = None
+        bad_ws2.recv.side_effect = ssl.SSLEOFError("eof on subscribe")
+        client._ws = bad_ws2
+        client._send_cs = unittest.mock.MagicMock()
+        client._send_cs.encrypt.return_value = b"enc"
+        with self.assertRaises(ConnectionLost):
+            client.subscribe("sid-1", timeout=5.0)
+        self.assertEqual(bad_ws2.recv.call_count, 1)
+        self.assertIsNone(client._ws)
+
 
 if __name__ == "__main__":
     unittest.main()

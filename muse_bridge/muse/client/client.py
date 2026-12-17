@@ -346,11 +346,11 @@ class MuseClient:
             try:
                 _, frame = self._ws.recv(
                     timeout=min(20, max(0.05, deadline - time.time())))
-            except ConnectionError as e:
+            except TimeoutError:
+                continue
+            except Exception as e:
                 self.close()
                 raise ConnectionLost(f"gateway connection lost: {e}") from e
-            except Exception:
-                continue
             try:
                 pt = self._recv_cs.decrypt(frame)
             except Exception as e:
@@ -395,7 +395,7 @@ class MuseClient:
             # next Noise nonce, in order, under one chunk_id.
             for frame in chunked_transport_frames(env):
                 self._ws.send(self._send_cs.encrypt(frame))
-        except ConnectionError as e:
+        except Exception as e:
             self.close()
             raise ConnectionLost(f"gateway send failed: {e}") from e
         status, chunks = self._read_stream_to_end(seq, timeout)
@@ -846,7 +846,7 @@ class MuseClient:
             json.dumps(payload).encode())
         try:
             self._ws.send(self._send_cs.encrypt(transport_frame(env)))
-        except ConnectionError as e:
+        except Exception as e:
             self.close()
             raise ConnectionLost(f"gateway send failed: {e}") from e
         buf = b""
@@ -895,11 +895,11 @@ class MuseClient:
             try:
                 _, frame = self._ws.recv(
                     timeout=min(10, max(0.1, deadline - time.time())))
-            except ConnectionError as e:
+            except TimeoutError:
+                continue
+            except Exception as e:
                 self.close()
                 raise ConnectionLost(f"gateway connection lost: {e}") from e
-            except Exception:
-                continue
             try:
                 pt = self._recv_cs.decrypt(frame)
             except Exception as e:
