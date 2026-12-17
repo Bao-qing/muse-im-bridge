@@ -70,7 +70,7 @@ def safe_text(value):
     # bounded quantifiers keep backtracking linear on long unbroken strings.
     text = _KEY_VALUE.sub(r"\1[REDACTED]", text)
     text = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b", _REDACTED, text)
-    text = re.sub(r"[\r\n]+", r"\n", text)
+    text = re.sub(r"[\r\n]+", r"\\n", text)
     return text
 
 
