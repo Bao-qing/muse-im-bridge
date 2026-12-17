@@ -65,7 +65,7 @@ class OneBotGateway:
         self.route = route or DIRECT_ROUTE
         self.self_id: Optional[str] = None
         self._running = False
-        self._stop_event = asyncio.Event()
+        self._sleep_task: Optional[asyncio.Task] = None
         self._ws = None
         self._connect_tasks: set[asyncio.Task] = set()
         self._dispatch_tasks: set[asyncio.Task] = set()
@@ -76,7 +76,6 @@ class OneBotGateway:
             return
 
         self._running = True
-        self._stop_event.clear()
         ssl_ctx = ssl.create_default_context()
         ssl_ctx.check_hostname = False
         ssl_ctx.verify_mode = ssl.CERT_NONE
@@ -145,17 +144,23 @@ class OneBotGateway:
                 if not self._running:
                     break
                 logger.warning("OneBot WS connection error; reconnecting in %.0fs: %s", backoff, safe_error(e))
+                self._sleep_task = asyncio.create_task(asyncio.sleep(backoff))
                 try:
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
-                except TimeoutError:
-                    pass
+                    await self._sleep_task
+                except asyncio.CancelledError:
+                    if not self._running:
+                        break
+                    raise
+                finally:
+                    self._sleep_task = None
                 backoff = min(backoff * 2, MAX_BACKOFF_S)
             finally:
                 self._ws = None
 
     async def stop(self) -> None:
         self._running = False
-        self._stop_event.set()
+        if self._sleep_task is not None and not self._sleep_task.done():
+            self._sleep_task.cancel()
         tasks = [t for t in (*self._connect_tasks, *self._dispatch_tasks) if not t.done()]
         for task in tasks:
             task.cancel()
