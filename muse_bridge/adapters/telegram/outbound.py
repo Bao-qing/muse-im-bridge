@@ -203,23 +203,43 @@ class TelegramSender:
             if error is not None:
                 return error
 
+        failures = []
         for label, field, method, media, cap in (
             ("image", "photo", "sendPhoto", envelope.images, min(PHOTO_CAP, self.config.max_image_bytes)),
             ("file", "document", "sendDocument", envelope.files, min(UPLOAD_CAP, self.config.max_file_bytes)),
             ("video", "video", "sendVideo", envelope.videos, min(UPLOAD_CAP, self.config.max_video_upload_bytes)),
         ):
             for descriptor in media:
+                known_size = descriptor.get("oversize_bytes")
+                if descriptor.get("oversize_exceeded") or (type(known_size) is int and known_size > cap):
+                    if type(known_size) is int and known_size > cap:
+                        failures.append(f"Telegram {label} exceeds upload limit ({known_size} > {cap} bytes)")
+                    else:
+                        failures.append(f"Telegram {label} exceeds upload limit (> {cap} bytes)")
+                    continue
                 data = descriptor.get("data")
+                if (not isinstance(data, (bytes, bytearray)) or not data) and isinstance(descriptor.get("url"), str):
+                    try:
+                        data = await self.client.download_url(descriptor["url"], cap)
+                    except (ValueError, TelegramAPIError) as exc:
+                        failures.append(str(exc))
+                        continue
                 if isinstance(data, (bytes, bytearray)) and len(data) > cap:
-                    return failure(f"Telegram {label} exceeds upload limit ({len(data)} > {cap} bytes)")
+                    failures.append(f"Telegram {label} exceeds upload limit ({len(data)} > {cap} bytes)")
+                    continue
                 if not isinstance(data, (bytes, bytearray)) or not data:
-                    return failure(f"Telegram {label} preparation failed (file bytes required)")
+                    failures.append(f"Telegram {label} preparation failed (file bytes required)")
+                    continue
                 name = descriptor.get("filename")
                 if not isinstance(name, str) or not name.strip():
                     name = {"image": "image.jpg", "file": "file.bin", "video": "video.mp4"}[label]
                 error = await send(method, files={field: (name, bytes(data))})
                 if error is not None:
-                    return error
+                    if error.status == DeliveryStatus.UNKNOWN:
+                        return error
+                    failures.append(error.reason or f"Telegram {label} rejected")
+        if failures:
+            return failure("; ".join(failures))
         if not receipts:
             return failure("Empty Telegram delivery")
         return DeliveryResult(DeliveryStatus.CONFIRMED, receipts)

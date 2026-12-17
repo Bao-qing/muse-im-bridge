@@ -1,8 +1,10 @@
 """Official Telegram Bot API transport. Never expose token-bearing URLs in errors."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -122,3 +124,50 @@ class TelegramClient:
         except httpx.HTTPError:
             raise TelegramAPIError("file download") from None
         return bytes(data)
+
+    @staticmethod
+    def _validate_public_url(url: str) -> str:
+        parsed = urlsplit(url.strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("Invalid external media URL")
+        host = parsed.hostname.lower().rstrip(".")
+        if host == "localhost" or host.endswith(".localhost"):
+            raise ValueError("Private external media URL rejected")
+        try:
+            ip = ipaddress.ip_address(host)
+            if not ip.is_global:
+                raise ValueError("Private external media URL rejected")
+        except ValueError as exc:
+            if "rejected" in str(exc):
+                raise
+        return url.strip()
+
+    async def download_url(self, url: str, max_bytes: int) -> bytes:
+        cap = min(max_bytes, UPLOAD_CAP)
+        if cap <= 0 or not isinstance(url, str) or not url.strip():
+            raise ValueError("Telegram external media has no usable URL or limit")
+        current = self._validate_public_url(url)
+        try:
+            for _ in range(4):
+                target = self.route.http_url(current)
+                async with self._http.stream("GET", target, timeout=self._download_timeout) as response:
+                    if response.status_code in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise TelegramAPIError("external media download", status=response.status_code)
+                        current = self._validate_public_url(urljoin(current, location))
+                        continue
+                    if not response.is_success:
+                        raise TelegramAPIError("external media download", status=response.status_code)
+                    length = response.headers.get("content-length", "")
+                    if length.isascii() and length.isdecimal() and len(length) <= 20 and int(length) > cap:
+                        raise ValueError(f"Telegram media exceeds upload limit ({int(length)} > {cap} bytes)")
+                    data = bytearray()
+                    async for chunk in response.aiter_bytes(chunk_size=65536):
+                        if len(data) + len(chunk) > cap:
+                            raise ValueError(f"Telegram media exceeds upload limit (> {cap} bytes)")
+                        data.extend(chunk)
+                    return bytes(data)
+        except httpx.HTTPError:
+            raise TelegramAPIError("external media download") from None
+        raise TelegramAPIError("external media download")
