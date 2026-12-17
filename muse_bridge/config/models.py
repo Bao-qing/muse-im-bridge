@@ -528,7 +528,7 @@ class ConfigLoader:
         return result
 
     @classmethod
-    def _read_raw(cls, config_path: Optional[str] = None) -> dict:
+    def _read_raw(cls, config_path: Optional[str] = None, *, require_explicit: bool = False) -> dict:
         """Read configuration only, with the same legacy const.json precedence."""
         raw_data: dict = {}
         target_path = config_path
@@ -542,7 +542,7 @@ class ConfigLoader:
 
         if target_path:
             if not os.path.exists(target_path):
-                if config_path:
+                if config_path and require_explicit:
                     raise FileNotFoundError(f"Config file not found: {target_path}")
             else:
                 with open(target_path, "r", encoding="utf-8") as f:
@@ -631,7 +631,7 @@ class ConfigLoader:
 
     @classmethod
     def load(cls, config_path: Optional[str] = None) -> AppConfig:
-        raw_data = cls._read_raw(config_path)
+        raw_data = cls._read_raw(config_path, require_explicit=True)
         network_cfg = cls._network_from_raw(raw_data)
         wechat_cfg = cls._wechat_from_raw(raw_data)
         overrides = raw_data.get("overrides", {})
