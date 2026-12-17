@@ -224,6 +224,14 @@ class MuseWSReceiveTests(unittest.TestCase):
             ws.send(b"hello")
         self.assertEqual(sock.sent[1], b"\x82\x85mask" + bytes(b ^ b"mask"[i % 4] for i, b in enumerate(b"hello")))
 
+    def test_ws_send_resets_short_recv_timeout(self):
+        ws, sock = self.make_ws(socket.timeout())
+        with self.assertRaises(socket.timeout):
+            ws.recv(timeout=0.05)
+        self.assertEqual(sock.timeouts[-1], 0.05)
+        ws.send(b"ping")
+        self.assertEqual(sock.timeouts[-1], 20.0)
+
 
 class MuseClientDisconnectTests(unittest.TestCase):
     def test_connection_lost_closes_dead_socket_so_wait_turn_reconnects(self):
@@ -324,6 +332,26 @@ class MuseClientDisconnectTests(unittest.TestCase):
             service.send_turn("sid-1", "hello", should_cancel=cancel_fn)
         self.assertEqual(order, ["subscribe", "send", "reset", ("wait_push", cancel_fn)])
         client.wait_turn.assert_not_called()
+
+    def test_ws_handshake_failure_closes_socket_and_proxy_defaults_port(self):
+        from muse_bridge.muse.client.transport import WS
+
+        raw_sock = ChunkSocket([b"HTTP/1.1 407 Proxy Auth Required\r\n\r\n"])
+        created = []
+
+        def fake_create(addr, timeout=15):
+            created.append(addr)
+            return raw_sock
+
+        with patch("muse_bridge.muse.client.transport.socket.create_connection", side_effect=fake_create):
+            with self.assertRaisesRegex(RuntimeError, "proxy CONNECT failed"):
+                WS("wss://offline.test/ws", proxy_url="http://user%40a@proxy.example.com")
+        self.assertEqual(created, [("proxy.example.com", 80)])
+        self.assertTrue(raw_sock.closed)
+        # Password is None -> should encode "user@a:" instead of "user%40a:None"
+        import base64
+        expected_auth = base64.b64encode(b"user@a:").decode()
+        self.assertIn(f"Proxy-Authorization: Basic {expected_auth}".encode(), raw_sock.sent[0])
 
 
 if __name__ == "__main__":
