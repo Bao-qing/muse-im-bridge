@@ -194,6 +194,9 @@ class PushSubscription:
                     return events
                 if self._ended:
                     raise ConnectionLost("push subscription ended")
+            elif kind == "reset":
+                self._ended = True
+                raise ConnectionLost("push subscription reset")
         events.extend(self.drain_events())
         return events
 
@@ -233,6 +236,8 @@ class MuseClient:
             sub.feed_bytes(detail.get("data", b""))
         elif kind == "response" and detail.get("body"):
             sub.feed_bytes(detail["body"])
+        elif kind == "reset":
+            sub._ended = True
         if detail.get("end_body"):
             sub._ended = True
 
@@ -374,6 +379,8 @@ class MuseClient:
                 chunks.append(detail["data"])
                 if detail["end_body"]:
                     break
+            elif kind == "reset":
+                raise ConnectionLost("rpc stream reset by server")
         return status, chunks
 
     @observed("muse.rpc")
@@ -927,6 +934,8 @@ class MuseClient:
                     buf += data
                 if detail.get("end_body"):
                     raise SubscribeError("subscribe stream ended without ACK")
+            elif kind == "reset":
+                raise SubscribeError("subscribe stream reset by server")
         raise SubscribeError(f"subscribe timed out after {timeout}s")
 
     def wait_push(self, sub, session_id, text, sent_mid, timeout=120,
