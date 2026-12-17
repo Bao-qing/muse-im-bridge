@@ -72,6 +72,8 @@ class QQGatewayLifecycleCase(unittest.IsolatedAsyncioTestCase):
 
         def fake_select(rlist, wlist, xlist, timeout):
             # Never report readable from OS select; initial_buf & ssl.pending() must still be parsed!
+            import time
+            time.sleep(0.002)
             return ([], list(wlist), [])
 
         with patch("muse_bridge.adapters.qq.ws_transport.select.select", side_effect=fake_select):
@@ -98,3 +100,40 @@ class QQGatewayLifecycleCase(unittest.IsolatedAsyncioTestCase):
                 await ws.close()
                 ws._thread.join(timeout=2.0)
         self.assertTrue(sock.closed)
+
+    async def test_op9_closes_old_socket_cancels_heartbeat_and_applies_backoff(self):
+        client = MagicMock()
+        client.get_gateway_url.return_value = "wss://example.invalid/qq"
+        client.get_access_token.return_value = "tok"
+        gateway = QQGateway(client=client, on_event=AsyncMock())
+
+        sockets = []
+        sleeps = []
+
+        def make_ws():
+            ws = MagicMock()
+            ws.send_text = AsyncMock()
+            ws.close = AsyncMock()
+            ws.recv = AsyncMock(side_effect=[
+                '{"op": 10, "d": {"heartbeat_interval": 60000}}',
+                '{"op": 9, "d": false}',
+            ])
+            sockets.append(ws)
+            return ws
+
+        async def fake_sleep(delay):
+            if delay > 30.0:
+                await asyncio.Event().wait()
+            sleeps.append(delay)
+            if len(sleeps) >= 2:
+                gateway._running = False
+
+        with patch("muse_bridge.adapters.qq.gateway.QQWebSocket.connect", new=AsyncMock(side_effect=lambda *a, **kw: make_ws())), \
+             patch("muse_bridge.adapters.qq.gateway.asyncio.sleep", side_effect=fake_sleep):
+            await asyncio.wait_for(gateway.start(), 3.0)
+
+        self.assertEqual(len(sockets), 2)
+        for ws in sockets:
+            ws.close.assert_awaited_once()
+        self.assertIsNone(gateway._heartbeat_task)
+        self.assertEqual(sleeps, [1.0, 2.0])

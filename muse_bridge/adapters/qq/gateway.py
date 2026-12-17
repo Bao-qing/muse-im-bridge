@@ -62,7 +62,27 @@ class QQGateway:
         self._session_id: Optional[str] = None
         self._last_seq: Optional[int] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
+        self._dispatch_tasks: set[asyncio.Task] = set()
+        self._heartbeat_acked: bool = True
         self._connection_id: Optional[str] = None
+        self._session_ready: bool = False
+
+    async def _cleanup_connection(self) -> None:
+        hb = self._heartbeat_task
+        self._heartbeat_task = None
+        if hb is not None:
+            hb.cancel()
+            try:
+                await hb
+            except (asyncio.CancelledError, Exception):
+                pass
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
 
     async def start(self) -> None:
         self._running = True
@@ -71,8 +91,10 @@ class QQGateway:
         while self._running:
             connection_id = new_id()
             started = time.perf_counter()
+            self._session_ready = False
+            need_backoff = False
             try:
-                gateway_url = self.route.ws_url(self.client.get_gateway_url())
+                gateway_url = self.route.ws_url(await asyncio.to_thread(self.client.get_gateway_url))
                 if self.debug:
                     logger.debug("Connecting to QQ gateway %s", safe_url(gateway_url))
                 _trace_gateway("connect.start", connection_id, url=safe_url(gateway_url))
@@ -86,8 +108,11 @@ class QQGateway:
                 _trace_gateway("connect.end", connection_id,
                                transport_connection_id=getattr(self._ws, "_connection_id", None),
                                duration_ms=(time.perf_counter() - started) * 1000)
-                backoff = 1.0  # Reset backoff on successful connect
                 await self._session_loop()
+                if self._session_ready:
+                    backoff = 1.0
+                if self._running:
+                    need_backoff = True
             except asyncio.CancelledError:
                 # Cancellation is shutdown, not a reconnectable socket failure.
                 # Swallowing it prevents the parent gateway from ever stopping.
@@ -95,29 +120,36 @@ class QQGateway:
                 raise
             except QQWSClosed as e:
                 _trace_gateway("disconnect", connection_id, error=safe_error(e))
+                if self._session_ready:
+                    backoff = 1.0
                 if not self._running:
                     break
                 if self.debug:
                     logger.debug("QQ gateway disconnected; reconnecting in %ss: %s", backoff, safe_error(e))
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 30.0)
+                need_backoff = True
             except Exception as e:
                 _trace_gateway("connect.error", connection_id, error=safe_error(e),
                                duration_ms=(time.perf_counter() - started) * 1000)
                 if not self._running:
                     break
                 logger.error("QQ gateway connection failed: %s", safe_error(e))
+                need_backoff = True
+            finally:
+                await self._cleanup_connection()
+
+            if need_backoff and self._running:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30.0)
 
     async def stop(self) -> None:
         self._running = False
-        if self._heartbeat_task:
-            self._heartbeat_task.cancel()
-            self._heartbeat_task = None
-        if self._ws:
-            await self._ws.close()
-            self._ws = None
+        await self._cleanup_connection()
+        if self._dispatch_tasks:
+            tasks = list(self._dispatch_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._dispatch_tasks.clear()
 
     async def _session_loop(self) -> None:
         ws = self._ws
@@ -132,6 +164,8 @@ class QQGateway:
                 msg = json.loads(raw)
             except Exception:
                 continue
+            if not isinstance(msg, dict):
+                continue
 
             op = msg.get("op")
             t = msg.get("t")
@@ -144,17 +178,22 @@ class QQGateway:
 
             # Op 10: Hello -> Start heartbeat and Identify
             if op == 10:
-                interval_ms = d.get("heartbeat_interval", 45000)
+                payload = d if isinstance(d, dict) else {}
+                interval_ms = payload.get("heartbeat_interval", 45000)
+                if not isinstance(interval_ms, (int, float)) or interval_ms <= 0:
+                    interval_ms = 45000
                 if self._heartbeat_task:
                     self._heartbeat_task.cancel()
-                self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(interval_ms / 1000.0))
+                self._heartbeat_acked = True
+                self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(interval_ms / 1000.0, ws))
 
+                access_token = await asyncio.to_thread(self.client.get_access_token)
                 if self._session_id and self._last_seq is not None:
                     # Try Resume
                     resume_payload = {
                         "op": 6,
                         "d": {
-                            "token": f"QQBot {self.client.get_access_token()}",
+                            "token": f"QQBot {access_token}",
                             "session_id": self._session_id,
                             "seq": self._last_seq,
                         },
@@ -166,7 +205,7 @@ class QQGateway:
                     identify_payload = {
                         "op": 2,
                         "d": {
-                            "token": f"QQBot {self.client.get_access_token()}",
+                            "token": f"QQBot {access_token}",
                             "intents": INTENTS,
                             "shard": [0, 1],
                             "properties": {
@@ -179,19 +218,29 @@ class QQGateway:
                     _trace_gateway("send", connection_id, direction="out", op=2, intents=INTENTS, shard=[0, 1])
                     await ws.send_text(json.dumps(identify_payload))
 
+            # Op 11: Heartbeat ACK
+            elif op == 11:
+                self._heartbeat_acked = True
+
             # Op 0: Dispatch
             elif op == 0:
+                payload = d if isinstance(d, dict) else {}
                 if t == "READY":
-                    self._session_id = d.get("session_id")
+                    self._session_ready = True
+                    self._session_id = payload.get("session_id")
+                    user_info = payload.get("user") if isinstance(payload.get("user"), dict) else {}
                     logger.info("QQ gateway logged in (username_present=%s id_present=%s)",
-                                d.get("user", {}).get("username") is not None,
-                                d.get("user", {}).get("id") is not None)
+                                user_info.get("username") is not None,
+                                user_info.get("id") is not None)
                     _trace_gateway("ready", connection_id, session_present=bool(self._session_id))
                 elif t == "RESUMED":
+                    self._session_ready = True
                     if self.debug:
                         logger.debug("QQ gateway session resumed successfully")
                 elif t in ("C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE", "AT_MESSAGE_CREATE"):
-                    asyncio.create_task(self._safe_dispatch(t, d))
+                    task = asyncio.create_task(self._safe_dispatch(t, payload))
+                    self._dispatch_tasks.add(task)
+                    task.add_done_callback(self._dispatch_tasks.discard)
 
             # Op 1: Heartbeat requested
             elif op == 1:
@@ -218,14 +267,21 @@ class QQGateway:
         except Exception as e:
             logger.error("QQ gateway event dispatch failed: %s", safe_error(e))
 
-    async def _heartbeat_loop(self, interval_s: float) -> None:
+    async def _heartbeat_loop(self, interval_s: float, ws: Optional[QQWebSocket] = None) -> None:
         connection_id = self._connection_id
-        while self._running and self._ws:
+        target_ws = ws or self._ws
+        while self._running and target_ws is not None and self._ws is target_ws:
             try:
                 await asyncio.sleep(interval_s)
-                if self._ws:
-                    _trace_gateway("send", connection_id, direction="out", op=1, s=self._last_seq)
-                    await self._ws.send_text(json.dumps({"op": 1, "d": self._last_seq}))
+                if self._ws is not target_ws:
+                    break
+                if not self._heartbeat_acked:
+                    logger.warning("QQ gateway heartbeat ACK missed; closing connection to reconnect")
+                    await target_ws.close()
+                    break
+                self._heartbeat_acked = False
+                _trace_gateway("send", connection_id, direction="out", op=1, s=self._last_seq)
+                await target_ws.send_text(json.dumps({"op": 1, "d": self._last_seq}))
             except asyncio.CancelledError:
                 break
             except Exception:
