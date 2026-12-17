@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -201,6 +202,7 @@ class OutboundDispatcher:
         self._reference_account = None
         self.muse_service.interactions.register_namespace(self.platform, self.account_identity(), owner=self)
 
+        self._state_lock = threading.RLock()
         self._running = False
         self._stop_event = asyncio.Event()
         self._using_push_stream = False
@@ -268,13 +270,14 @@ class OutboundDispatcher:
         """
         if not session_id:
             return
-        if fresh:
-            self._gated.add(session_id)
-            self._uncreated_sessions.add(session_id)
-        else:
-            # A message was just posted to this session -> it now exists on server!
-            self._uncreated_sessions.discard(session_id)
-            self._pending_subscribe.add(session_id)
+        with self._state_lock:
+            if fresh:
+                self._gated.add(session_id)
+                self._uncreated_sessions.add(session_id)
+            else:
+                # A message was just posted to this session -> it now exists on server!
+                self._uncreated_sessions.discard(session_id)
+                self._pending_subscribe.add(session_id)
         self._hot_until[session_id] = time.monotonic() + max(5, self.config.session_hot_window_s)
 
     def _load_state(self) -> None:
@@ -294,9 +297,11 @@ class OutboundDispatcher:
         if not state_file:
             return
         try:
+            with self._state_lock:
+                seen_snapshot = list(self._seen_ids)[-2000:]
             atomic_json_write(state_file, {
                 "last_seq": self._last_seq,
-                "seen_ids": list(self._seen_ids)[-2000:],
+                "seen_ids": seen_snapshot,
                 "updated_ts": time.time(),
             })
         except Exception as exc:
@@ -349,12 +354,14 @@ class OutboundDispatcher:
         """Fetch authoritative history of one session and read workspace media."""
         try:
             hist = client.get_history(session_id, 25)
-            self._uncreated_sessions.discard(session_id)
+            with self._state_lock:
+                self._uncreated_sessions.discard(session_id)
         except Exception as e:
             msg = str(e).lower()
             if "status 404" in msg or "not_found" in msg or "session not found" in msg:
                 # Session not yet created on Muse server (lazy-created upon first message)
-                self._uncreated_sessions.add(session_id)
+                with self._state_lock:
+                    self._uncreated_sessions.add(session_id)
                 return []
             raise
 
@@ -717,26 +724,28 @@ class OutboundDispatcher:
                         continue
 
                     # 1. Sync subscriptions & initial hydration for newly watched or re-activated sessions
-                    for sid in list(self._pending_subscribe):
-                        if sid in subscribed_sids and sid in self._gated:
-                            self._pending_subscribe.discard(sid)
-                    need_setup = [
-                        sid for sid in watched
-                        if (sid not in self._gated)
-                        or (sid in self._pending_subscribe)
-                        or (sid not in subscribed_sids and sid not in self._uncreated_sessions)
-                    ]
+                    with self._state_lock:
+                        for sid in list(self._pending_subscribe):
+                            if sid in subscribed_sids and sid in self._gated:
+                                self._pending_subscribe.discard(sid)
+                        need_setup = [
+                            sid for sid in watched
+                            if (sid not in self._gated)
+                            or (sid in self._pending_subscribe)
+                            or (sid not in subscribed_sids and sid not in self._uncreated_sessions)
+                        ]
+                        gated_snapshot = set(self._gated)
+                        subscribed_snapshot = set(subscribed_sids)
 
                     if need_setup:
-                        def _setup_sessions(sids: List[str]) -> List[Tuple[str, List[dict], bool, bool]]:
-                            out: List[Tuple[str, List[dict], bool, bool]] = []
+                        def _setup_sessions(sids: List[str]) -> List[Tuple[str, List[dict], bool, bool, bool]]:
+                            out: List[Tuple[str, List[dict], bool, bool, bool]] = []
                             for sid in sids:
                                 if not self.session_mapper.owners(sid):
                                     continue
-                                is_init = sid not in self._gated
-                                self._pending_subscribe.discard(sid)
+                                is_init = sid not in gated_snapshot
                                 hist: List[dict] = []
-                                sub_ok = sid in subscribed_sids
+                                sub_ok = sid in subscribed_snapshot
 
                                 if not sub_ok:
                                     try:
@@ -748,18 +757,21 @@ class OutboundDispatcher:
                                         s_msg = str(se).lower()
                                         if "not found" in s_msg or "not_found" in s_msg or "404" in s_msg:
                                             # Lazy session not created on server yet; mark gated & wait for post_message
-                                            self._uncreated_sessions.add(sid)
-                                            out.append((sid, [], is_init, False))
+                                            out.append((sid, [], is_init, False, True))
                                             continue
                                         raise
 
                                 # Session exists on server: fetch history once for initial gate or post-create sync
                                 hist = self._fetch_session(client, sid)
-                                out.append((sid, hist, is_init, sub_ok))
+                                out.append((sid, hist, is_init, sub_ok, False))
                             return out
 
                         setup_results = await loop.run_in_executor(None, _setup_sessions, need_setup)
-                        for sid, hist, is_init, sub_ok in setup_results:
+                        for sid, hist, is_init, sub_ok, is_uncreated in setup_results:
+                            with self._state_lock:
+                                self._pending_subscribe.discard(sid)
+                                if is_uncreated:
+                                    self._uncreated_sessions.add(sid)
                             if sub_ok:
                                 subscribed_sids.add(sid)
                                 trackers.setdefault(sid, PushTurnTracker(sid))

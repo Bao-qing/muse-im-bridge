@@ -16,11 +16,11 @@ class _SessionUnion:
         self.gateway = gateway
 
     def session_ids(self):
-        return list(dict.fromkeys(sid for ctx in self.gateway.contexts.values()
+        return list(dict.fromkeys(sid for ctx in self.gateway.contexts_snapshot()
                                   for sid in ctx.session_mapper.session_ids()))
 
     def owners(self, sid):
-        return [(ctx.identity, kind, target) for ctx in self.gateway.contexts.values()
+        return [(ctx.identity, kind, target) for ctx in self.gateway.contexts_snapshot()
                 for kind, target in ctx.session_mapper.owners(sid)]
 
 
@@ -52,7 +52,7 @@ class MuseEventPump(OutboundDispatcher):
 
     async def _hydrate_and_dispatch(self, sid, hist, is_initial_gate):
         self._gated.add(sid)
-        for ctx in list(self.gateway.contexts.values()):
+        for ctx in self.gateway.contexts_snapshot():
             if not ctx.owns_session(sid):
                 continue
             ctx.outbound_pusher._using_push_stream = True
@@ -66,13 +66,13 @@ class MuseEventPump(OutboundDispatcher):
             sid, hist = await queue.get()
             try:
                 if hist is None:
-                    if ctx in self.gateway.contexts.values() and ctx.owns_session(sid):
+                    if ctx in self.gateway.contexts_snapshot() and ctx.owns_session(sid):
                         await ctx.outbound_pusher.on_turn_finished(sid)
                     continue
                 # Wait for post_message -> route registration, but never hold a
                 # session submit lock during slow platform delivery.
                 async with self.gateway.session_lock(sid):
-                    valid = ctx in self.gateway.contexts.values() and ctx.owns_session(sid)
+                    valid = ctx in self.gateway.contexts_snapshot() and ctx.owns_session(sid)
                 if valid:
                     await ctx.outbound_pusher._hydrate_and_dispatch(
                         sid, hist, is_initial_gate=sid not in ctx.outbound_pusher._gated)
@@ -84,7 +84,7 @@ class MuseEventPump(OutboundDispatcher):
                 queue.task_done()
 
     async def on_turn_finished(self, sid):
-        for ctx in list(self.gateway.contexts.values()):
+        for ctx in self.gateway.contexts_snapshot():
             if not ctx.owns_session(sid):
                 continue
             worker = self._workers.get(ctx)
@@ -95,7 +95,7 @@ class MuseEventPump(OutboundDispatcher):
                 await ctx.outbound_pusher.on_turn_finished(sid)
 
     async def on_turns_cleared(self):
-        for ctx in list(self.gateway.contexts.values()):
+        for ctx in self.gateway.contexts_snapshot():
             await ctx.outbound_pusher.on_turns_cleared()
 
     async def _notify_login_required(self):
@@ -106,11 +106,11 @@ class MuseEventPump(OutboundDispatcher):
         self.gateway.reset_login_notice()
 
     def _is_event_already_handled(self, session_id, mid):
-        owners = [ctx for ctx in self.gateway.contexts.values() if ctx.owns_session(session_id)]
+        owners = [ctx for ctx in self.gateway.contexts_snapshot() if ctx.owns_session(session_id)]
         return not owners or all(ctx.outbound_pusher._is_event_already_handled(session_id, mid) for ctx in owners)
 
     def _media_upload_cap(self, session_id, kind):
-        owners = [ctx for ctx in self.gateway.contexts.values() if ctx.owns_session(session_id)]
+        owners = [ctx for ctx in self.gateway.contexts_snapshot() if ctx.owns_session(session_id)]
         attr = {"image": "max_image_bytes", "file": "max_file_bytes", "video": "max_video_upload_bytes"}[kind]
         return max((getattr(ctx.config, attr) for ctx in owners), default=getattr(self.config, attr))
 

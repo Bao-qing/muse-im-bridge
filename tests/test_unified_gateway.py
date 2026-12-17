@@ -758,6 +758,49 @@ class UnifiedGatewayCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "handled")
         self.service.toggle_reaction.assert_called_once_with("muse-1", "👍")
 
+    async def test_muse_event_pump_threadsafe_contexts_snapshot(self):
+        import threading
+
+        driver1, ctx1 = self.driver("qq", "acc1")
+        ctx1.session_mapper.bind("private", "u", "sid-shared")
+        pump = MuseEventPump(self.gateway)
+        errors = []
+        stop = threading.Event()
+
+        def reader():
+            try:
+                for _ in range(500):
+                    if stop.is_set():
+                        break
+                    pump.session_mapper.session_ids()
+                    pump.session_mapper.owners("sid-shared")
+                    pump._is_event_already_handled("sid-shared", "m-1")
+                    pump._media_upload_cap("sid-shared", "image")
+            except Exception as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=reader)
+        t.start()
+        try:
+            for i in range(15):
+                d = Driver(
+                    QQConfig(
+                        app_id=f"extra-{i}", app_secret="s",
+                        routes_file=str(self.root / f"r{i}.json"),
+                        session_map_file=str(self.root / f"s{i}.json"),
+                        push_state_file=str(self.root / f"p{i}.json"),
+                        delivered_file=str(self.root / f"d{i}.jsonl"),
+                        access_requests=AccessRequestsConfig(state_file=str(self.root / f"a{i}.json")),
+                    ),
+                    f"p{i}",
+                    f"extra-{i}",
+                )
+                self.gateway.mount(d, name=f"p{i}")
+        finally:
+            stop.set()
+            t.join(timeout=5)
+        self.assertEqual(errors, [])
+
     def test_platform_modules_do_not_import_business_services(self):
         root = Path(__file__).resolve().parents[1] / "muse_bridge" / "adapters"
         for py_file in root.rglob("*.py"):

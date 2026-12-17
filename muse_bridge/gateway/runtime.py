@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import threading
 from pathlib import Path
 
 from ..config.models import ChatConfig, GatewayConfig
@@ -27,6 +28,7 @@ class UnifiedGateway:
         self.config = config or GatewayConfig()
         self.adapters = {}
         self.contexts = {}
+        self._contexts_lock = threading.RLock()
         self.pipeline = InboundPipeline()
         self.feed = GatewayFeedCoordinator(self)
         self.events = None
@@ -104,18 +106,23 @@ class UnifiedGateway:
             changes["access_requests"] = dataclasses.replace(access, state_file=str(access.state_file) + "." + suffix)
         return dataclasses.replace(config, **changes)
 
+    def contexts_snapshot(self):
+        with self._contexts_lock:
+            return tuple(self.contexts.values())
+
     def identity_changed(self, adapter):
         if adapter not in self.adapters.values():
             raise ValueError("Unregistered adapter cannot publish an identity")
         identity = adapter.account_identity()
         if not identity:
             return
-        current = self.contexts.get(adapter)
-        if current and current.account_identity() == identity:
-            return
-        if any(ctx.name == adapter.name and ctx.account_identity() == identity
-               for other, ctx in self.contexts.items() if other is not adapter):
-            raise ValueError("A platform account may only be mounted once")
+        with self._contexts_lock:
+            current = self.contexts.get(adapter)
+            if current and current.account_identity() == identity:
+                return
+            if any(ctx.name == adapter.name and ctx.account_identity() == identity
+                   for other, ctx in self.contexts.items() if other is not adapter):
+                raise ValueError("A platform account may only be mounted once")
         config = self._account_config(adapter)
         seed_main = (getattr(config, "seed_main_session", True) and config is adapter.config
                      and (current is None or current.account_identity() == identity))
@@ -123,7 +130,9 @@ class UnifiedGateway:
             self._login_notified.discard(current)
             if config is adapter.config:
                 config = dataclasses.replace(config, session_bindings={})
-        self.contexts[adapter] = ChannelContext(adapter, self, config=config, seed_main=seed_main)
+        new_ctx = ChannelContext(adapter, self, config=config, seed_main=seed_main)
+        with self._contexts_lock:
+            self.contexts[adapter] = new_ctx
         self._contexts_ready.set()
 
     def session_lock(self, sid):
