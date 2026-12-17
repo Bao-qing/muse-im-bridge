@@ -176,16 +176,12 @@ class QQGateway:
             if s is not None:
                 self._last_seq = s
 
-            # Op 10: Hello -> Start heartbeat and Identify
+            # Op 10: Hello -> Identify/Resume then start heartbeat
             if op == 10:
                 payload = d if isinstance(d, dict) else {}
                 interval_ms = payload.get("heartbeat_interval", 45000)
                 if not isinstance(interval_ms, (int, float)) or interval_ms <= 0:
                     interval_ms = 45000
-                if self._heartbeat_task:
-                    self._heartbeat_task.cancel()
-                self._heartbeat_acked = True
-                self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(interval_ms / 1000.0, ws))
 
                 access_token = await asyncio.to_thread(self.client.get_access_token)
                 if self._session_id and self._last_seq is not None:
@@ -217,6 +213,11 @@ class QQGateway:
                     }
                     _trace_gateway("send", connection_id, direction="out", op=2, intents=INTENTS, shard=[0, 1])
                     await ws.send_text(json.dumps(identify_payload))
+
+                if self._heartbeat_task:
+                    self._heartbeat_task.cancel()
+                self._heartbeat_acked = True
+                self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(interval_ms / 1000.0, ws))
 
             # Op 11: Heartbeat ACK
             elif op == 11:
