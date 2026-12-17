@@ -246,6 +246,7 @@ class MuseTokenManager:
         if not self.mint_file:
             return
         directory = os.path.dirname(os.path.abspath(self.mint_file)) or "."
+        os.makedirs(directory, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=directory, prefix=".mint-", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -393,6 +394,6 @@ class MuseTokenManager:
                 raise LoginRequired("Muse 登录已失效，请管理员私聊发送 /登录。")
             if not self.vm_id:
                 self.vm_id = self.vm_id_from_token(self._token)
-            if not self.is_fresh():
+            if not self.is_fresh() or not self.vm_id:
                 return self.refresh_from_cookies()
             return self._token, self._notary_token, self.vm_id
