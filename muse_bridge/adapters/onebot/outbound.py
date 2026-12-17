@@ -87,10 +87,14 @@ class OneBotSender:
                         status = (DeliveryStatus.REJECTED if self._is_rejection(fallback_exc)
                                   else DeliveryStatus.UNKNOWN)
                         return status, kind, target, None, "OneBot fallback not confirmed"
+                    except ValueError:
+                        return DeliveryStatus.REJECTED, kind, target, None, "Invalid OneBot fallback target ID"
                     except Exception:
                         return DeliveryStatus.UNKNOWN, kind, target, None, "OneBot fallback outcome unknown"
                 else:
                     return DeliveryStatus.REJECTED, kind, target, None, "OneBot send refused"
+            except ValueError:
+                return DeliveryStatus.REJECTED, kind, target, None, "Invalid OneBot target ID"
             except Exception:
                 return DeliveryStatus.UNKNOWN, kind, target, None, "OneBot send outcome unknown"
             return DeliveryStatus.CONFIRMED, kind, target, body, ""
