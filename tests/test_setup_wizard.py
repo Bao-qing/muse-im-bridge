@@ -1069,6 +1069,46 @@ class TestManageConsoleAndWizardV2(unittest.TestCase):
         fake_tg.call.assert_awaited_once()
         fake_tg.close.assert_awaited_once()
 
+    def test_multi_channel_claim_waits_for_all_channels_even_if_first_claims_during_startup(self):
+        import manage
+
+        qq_client = mock.MagicMock()
+        qq_client.get_access_token.return_value = "tok"
+
+        class FastQQGateway:
+            def __init__(self, client, on_event, user_agent=""):
+                self.on_event = on_event
+
+            async def start(self):
+                # Claims immediately before Telegram finishes starting up
+                await self.on_event("C2C_MESSAGE_CREATE", {"id": "qm1", "author": {"user_openid": "QQ_U1"}})
+
+            async def stop(self):
+                pass
+
+        fake_tg = mock.MagicMock()
+        fake_tg.updates = mock.AsyncMock(side_effect=[
+            [],
+            [{"update_id": 200, "message": {"message_id": 7, "from": {"id": 888, "is_bot": False}, "chat": {"id": 888, "type": "private"}}}],
+            [],
+        ])
+        fake_tg.call = mock.AsyncMock(return_value={})
+        fake_tg.close = mock.AsyncMock()
+
+        with mock.patch("muse_bridge.adapters.qq.client.QQClient", return_value=qq_client), \
+             mock.patch("muse_bridge.adapters.qq.gateway.QQGateway", FastQQGateway), \
+             mock.patch("muse_bridge.adapters.telegram.client.TelegramClient", return_value=fake_tg), \
+             mock.patch("builtins.print"):
+            captured = asyncio.run(manage._listen_and_claim_channels(
+                ["qq", "telegram"],
+                {
+                    "qq": {"app_id": "1", "app_secret": "s", "proxy": "none"},
+                    "telegram": {"bot_token": "123456:AAH_valid_token_1234567890", "proxy": "none"},
+                },
+            ))
+        self.assertEqual(captured["qq"][0], "QQ_U1")
+        self.assertEqual(captured["telegram"][0], "888")
+
 
 if __name__ == "__main__":
     unittest.main()

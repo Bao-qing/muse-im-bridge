@@ -881,6 +881,8 @@ async def _listen_and_claim_channels(
         except Exception as exc:
             logger.debug("发送确认回复遇到异常 (%s): %s", ch, safe_error(exc))
 
+    startup_done = False
+
     def _record_claim(ch: str, user_id: str, chat_type: str, target_id: str, msg_id: Optional[str]) -> None:
         if ch in captured:
             return
@@ -888,7 +890,7 @@ async def _listen_and_claim_channels(
         print(f"\n🎉 [{CHANNEL_LABELS[ch]}] 捕获消息！用户: {user_id} ({chat_type}: {target_id})")
         ack_tasks.append(asyncio.create_task(_send_claim_ack(ch, user_id, chat_type, target_id, msg_id)))
         _print_progress()
-        if all(c in captured for c in active_channels):
+        if startup_done and active_channels and all(c in captured for c in active_channels):
             all_done.set()
 
     # 1. QQ 网关
@@ -1048,6 +1050,10 @@ async def _listen_and_claim_channels(
     if not active_channels:
         print("⚠️  没有可用于实时监听的渠道，将进入手动认领/跳过流程。")
         return captured
+
+    startup_done = True
+    if all(c in captured for c in active_channels):
+        all_done.set()
 
     print("\n" + "*" * 60)
     print("📡 实时认领监听已启动！请在下列已启用的聊天机器人中发送任意消息（私聊或群聊均可）：")
