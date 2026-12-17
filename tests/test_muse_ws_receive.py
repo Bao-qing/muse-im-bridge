@@ -293,6 +293,38 @@ class MuseClientDisconnectTests(unittest.TestCase):
         self.assertEqual(bad_ws2.recv.call_count, 1)
         self.assertIsNone(client._ws)
 
+    def test_muse_service_send_turn_subscribes_before_send_and_propagates_cancel(self):
+        from muse_bridge.config.models import MuseConfig
+        from muse_bridge.muse.client.errors import TurnCancelled
+        from muse_bridge.muse.service import MuseService
+
+        token = unittest.mock.MagicMock()
+        token.get_credentials.return_value = ("t", "n", "vm")
+        service = MuseService(MuseConfig(), token)
+        service.interactions.approvals_ready = True
+        order = []
+        sub = unittest.mock.MagicMock()
+        sub.reset.side_effect = lambda: order.append("reset")
+
+        client = unittest.mock.MagicMock()
+        client.__enter__.return_value = client
+        client.__exit__.return_value = False
+        client.subscribe.side_effect = lambda sid, timeout=20: (order.append("subscribe"), sub)[1]
+        client.send_message.side_effect = lambda **kw: (order.append("send"), "mid-1")[1]
+
+        def fake_wait_push(s, sid, text, mid, timeout=120, should_cancel=None):
+            order.append(("wait_push", should_cancel))
+            raise TurnCancelled("cancelled")
+
+        client.wait_push.side_effect = fake_wait_push
+        service.create_client = unittest.mock.MagicMock(return_value=client)
+        cancel_fn = lambda: False
+
+        with self.assertRaises(TurnCancelled):
+            service.send_turn("sid-1", "hello", should_cancel=cancel_fn)
+        self.assertEqual(order, ["subscribe", "send", "reset", ("wait_push", cancel_fn)])
+        client.wait_turn.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

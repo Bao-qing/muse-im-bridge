@@ -12,7 +12,15 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from .client import MuseClient, TurnResult
-from .client.errors import HandshakeError, TurnCancelled, LoginRequired, is_runtime_auth_error
+from .client.errors import (
+    ConnectionLost,
+    HandshakeError,
+    LoginRequired,
+    PushFailed,
+    SubscribeError,
+    TurnCancelled,
+    is_runtime_auth_error,
+)
 
 from ..config.models import MuseConfig
 from ..core.interactions import InteractionManager
@@ -249,8 +257,15 @@ class MuseService:
                     client, atts, text, threshold_bytes
                 )
 
-                # Send message
+                # Subscribe BEFORE sending so fast replies are not missed.
+                # Ignore pre-send subscribe failure (e.g. brand-new lazy session 404).
                 self.check_approval_gate(session_id)
+                sub = None
+                try:
+                    sub = client.subscribe(session_id, timeout=20)
+                except (SubscribeError, ConnectionLost):
+                    sub = None
+
                 sent_mid = client.send_message(
                     session_id=session_id,
                     text=processed_text,
@@ -260,6 +275,8 @@ class MuseService:
                     **({"in_reply_to": in_reply_to} if in_reply_to else {}),
                     **({"reply_to_target": reply_to_target} if reply_to_target else {}),
                 )
+                if sub is not None and hasattr(sub, "reset"):
+                    sub.reset()
                 logger.debug("Message posted to Muse session_id=%s sent_mid=%s", session_id, sent_mid)
                 trace_event("muse.service", "message.posted", session_id=session_id, sent_mid=sent_mid,
                             attachment_count=len(atts))
@@ -276,10 +293,19 @@ class MuseService:
                 # Wait for turn completion on the subscribe stream; a history
                 # poll takes over when the stream fails.
                 try:
-                    sub = client.subscribe(session_id, timeout=20)
-                    turn = client.wait_push(sub, session_id, processed_text, sent_mid, timeout=120)
-                except Exception:
-                    turn = client.wait_turn(session_id, processed_text, sent_mid=sent_mid, timeout=180, should_cancel=should_cancel)
+                    if sub is None:
+                        sub = client.subscribe(session_id, timeout=20)
+                    turn = client.wait_push(
+                        sub, session_id, processed_text, sent_mid, timeout=120,
+                        should_cancel=should_cancel,
+                    )
+                except TurnCancelled:
+                    raise
+                except (PushFailed, SubscribeError, ConnectionLost):
+                    turn = client.wait_turn(
+                        session_id, processed_text, sent_mid=sent_mid, timeout=180,
+                        should_cancel=should_cancel,
+                    )
 
                 client.mark_seen(session_id)
                 return turn
