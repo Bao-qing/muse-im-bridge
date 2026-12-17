@@ -232,6 +232,7 @@ class InboundPipeline:
             if new_sid != chat_session_id:
                 async with _session_guard(ctx, new_sid):
                     ctx.session_mapper.bind(target_type, target_id, new_sid)
+                    ctx.muse_service.interactions.managed_sessions.add(new_sid)
                     if cmd_name == "new":
                         ctx.outbound_pusher.track_session(new_sid, fresh=True)
                     else:
@@ -296,9 +297,11 @@ class InboundPipeline:
                         and can_manage and ctx.muse_service.config.session_id):
                     if not ctx.session_mapper.current("private", target_id):
                         ctx.session_mapper.bind("private", target_id, ctx.muse_service.config.session_id)
+                        ctx.muse_service.interactions.managed_sessions.add(ctx.muse_service.config.session_id)
 
                 # Resolve which Muse session this chat talks to
                 session_id, created = ctx.session_mapper.resolve(target_type, target_id)
+                ctx.muse_service.interactions.managed_sessions.add(session_id)
                 async with _session_guard(ctx, session_id):
                     if created:
                         ctx.outbound_pusher.track_session(session_id, fresh=True)
@@ -357,6 +360,7 @@ class InboundPipeline:
                     # A failed recovery POST is never replayed again.
                     try:
                         new_sid = ctx.session_mapper.new_session(target_type, target_id)
+                        ctx.muse_service.interactions.managed_sessions.add(new_sid)
                         async with _session_guard(ctx, new_sid):
                             ctx.outbound_pusher.track_session(new_sid, fresh=True)
                             sent_mid = await asyncio.to_thread(

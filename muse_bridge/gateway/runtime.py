@@ -160,6 +160,7 @@ class UnifiedGateway:
                     and ctx.can_manage(message.source.sender_id) and self.muse_service.config.session_id):
                 sid = self.muse_service.config.session_id
                 ctx.session_mapper.bind(key.kind, key.target, sid)
+                self.muse_service.interactions.managed_sessions.add(sid)
             parsed_cmd = CommandHandler.parse_command((message.text or "").strip())
             is_switch_cmd = parsed_cmd is not None and parsed_cmd[0] == "switch"
             try:
