@@ -680,17 +680,57 @@ class OutboundDispatcher:
 
             client = None
             retry_in = 0.0
+            in_flight_done: Optional[asyncio.Event] = None
+            close_on_thread_exit = threading.Event()
+            connect_cancelled = threading.Event()
+            connected_holder: List[Any] = []
+
+            def _submit_thread(fn, *args):
+                nonlocal in_flight_done
+                done_ev = asyncio.Event()
+                in_flight_done = done_ev
+
+                def _wrapped():
+                    try:
+                        return fn(*args)
+                    finally:
+                        if close_on_thread_exit.is_set() and client is not None:
+                            try:
+                                client.close()
+                            except Exception:
+                                pass
+                        try:
+                            loop.call_soon_threadsafe(done_ev.set)
+                        except RuntimeError:
+                            pass
+
+                return loop.run_in_executor(None, _wrapped), done_ev
+
             try:
                 def _connect_client():
                     c = self.muse_service.create_client()
                     try:
                         c.connect()
-                        return c
                     except Exception:
                         c.close()
                         raise
+                    if connect_cancelled.is_set():
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
+                        return None
+                    connected_holder.append(c)
+                    return c
 
-                client = await loop.run_in_executor(None, _connect_client)
+                connect_fut, _ = _submit_thread(_connect_client)
+                try:
+                    client = await connect_fut
+                except asyncio.CancelledError:
+                    connect_cancelled.set()
+                    raise
+                if client is None:
+                    break
                 self.reset_login_alert()
 
                 # Compatibility fallback if a test mock does not implement `subscribe`
@@ -769,7 +809,8 @@ class OutboundDispatcher:
                                 out.append((sid, hist, is_init, sub_ok, False))
                             return out
 
-                        setup_results = await loop.run_in_executor(None, _setup_sessions, need_setup)
+                        setup_fut, _ = _submit_thread(_setup_sessions, need_setup)
+                        setup_results = await setup_fut
                         for sid, hist, is_init, sub_ok, is_uncreated in setup_results:
                             with self._state_lock:
                                 self._pending_subscribe.discard(sid)
@@ -850,7 +891,8 @@ class OutboundDispatcher:
                                     synced.append((sid, reaction_events[sid]))
                         return synced, finished_sids
 
-                    synced_batches, finished_sids = await loop.run_in_executor(None, _read_And_sync_events)
+                    read_fut, _ = _submit_thread(_read_And_sync_events)
+                    synced_batches, finished_sids = await read_fut
                     for sid, hist in synced_batches:
                         await self._hydrate_and_dispatch(sid, hist, is_initial_gate=(sid not in self._gated))
                     for sid in finished_sids:
@@ -890,11 +932,21 @@ class OutboundDispatcher:
                     )
             finally:
                 self._using_push_stream = False
-                if client is not None:
+                if in_flight_done is not None and not in_flight_done.is_set():
                     try:
-                        await loop.run_in_executor(None, client.close)
-                    except Exception:
+                        await asyncio.wait_for(in_flight_done.wait(), timeout=3.0)
+                    except (Exception, asyncio.CancelledError):
                         pass
+                if client is None and connected_holder:
+                    client = connected_holder[0]
+                if client is not None:
+                    if in_flight_done is None or in_flight_done.is_set():
+                        try:
+                            await asyncio.shield(loop.run_in_executor(None, client.close))
+                        except (Exception, asyncio.CancelledError):
+                            pass
+                    else:
+                        close_on_thread_exit.set()
 
             if retry_in:
                 await self._wait_or_stop(retry_in)

@@ -741,6 +741,67 @@ class TestOutboundEventDriven(unittest.IsolatedAsyncioTestCase):
         self.assertIn("mid-proc-1", pusher._seen_ids)
         qq_client.send_message.assert_called_once()
 
+    async def test_cancel_during_connect_closes_orphaned_client(self):
+        import threading
+
+        pusher, _, muse_service, _ = self._make_pusher(bind_sid="sid-cancel-conn")
+        entered = threading.Event()
+        release = threading.Event()
+        fake_client = mock.MagicMock()
+
+        def slow_connect():
+            entered.set()
+            release.wait(timeout=5.0)
+
+        fake_client.connect.side_effect = slow_connect
+        muse_service.create_client.return_value = fake_client
+
+        pusher._running = True
+        task = asyncio.create_task(pusher._run_loop())
+        await asyncio.to_thread(entered.wait, 5.0)
+        task.cancel()
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5.0)
+        fake_client.close.assert_called_once()
+
+    async def test_cancel_during_read_waits_before_closing_client(self):
+        import threading
+
+        pusher, _, muse_service, _ = self._make_pusher(bind_sid="sid-cancel-read")
+        order = []
+        in_read = threading.Event()
+        release_read = threading.Event()
+
+        fake_client = mock.MagicMock()
+        fake_client.credentials_current.return_value = True
+        fake_client.get_history.return_value = []
+
+        def slow_read(timeout=1.0):
+            in_read.set()
+            release_read.wait(timeout=5.0)
+            order.append("read_exit")
+            return []
+
+        def record_close():
+            order.append("close")
+
+        fake_client.read_any_subscription_events.side_effect = slow_read
+        fake_client.close.side_effect = record_close
+        muse_service.create_client.return_value = fake_client
+
+        pusher._running = True
+        task = asyncio.create_task(pusher._run_loop())
+        await asyncio.to_thread(in_read.wait, 5.0)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        # Must NOT have closed while read thread is still running
+        self.assertEqual(order, [])
+        release_read.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5.0)
+        self.assertEqual(order, ["read_exit", "close"])
+
 
 if __name__ == "__main__":
     unittest.main()
