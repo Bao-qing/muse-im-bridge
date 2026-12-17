@@ -1109,6 +1109,29 @@ class TestManageConsoleAndWizardV2(unittest.TestCase):
         self.assertEqual(captured["qq"][0], "QQ_U1")
         self.assertEqual(captured["telegram"][0], "888")
 
+    def test_console_normalizes_scalar_admin_id_and_handles_invalid_network_in_probe(self):
+        import manage
+
+        console = manage.BridgeConsole("dummy.json", auto_save=False)
+        console.data = {
+            "adapters": {
+                "qq": {"enabled": True, "app_id": "1", "app_secret": "s", "admin_id": "OPENID_1"},
+            },
+            "network": {"proxy_url": "not-a-valid-url"},
+        }
+        line = console._channel_dashboard_line("qq")
+        self.assertIn("管理员 1 人", line)
+        with mock.patch("builtins.print"):
+            self.assertFalse(console._probe_single_channel("qq"))
+
+        # Claiming with scalar string admin_id must NOT split characters
+        console.data["network"] = {}
+        with mock.patch("manage._listen_and_claim_channels", new=mock.AsyncMock(return_value={"qq": ("OPENID_2", "private", "OPENID_2", "m1")})), \
+             mock.patch("manage._prompt_bool", return_value=True), \
+             mock.patch("builtins.print"):
+            console._daily_claim_for_channel("qq")
+        self.assertEqual(console.data["adapters"]["qq"]["admin_id"], ["OPENID_1", "OPENID_2"])
+
 
 if __name__ == "__main__":
     unittest.main()

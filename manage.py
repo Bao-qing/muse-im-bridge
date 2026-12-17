@@ -3590,6 +3590,14 @@ class BridgeConsole:
             return bool(entry.get("enabled", True))
         return bool(entry.get("enabled", False))
 
+    @staticmethod
+    def _normalize_admin_list(raw: Any) -> List[str]:
+        if isinstance(raw, list):
+            return [str(a) for a in raw if a is not None and not isinstance(a, bool) and str(a).strip()]
+        if isinstance(raw, (str, int)) and not isinstance(raw, bool) and str(raw).strip():
+            return [str(raw).strip()]
+        return []
+
     def _channel_dashboard_line(self, ch: str) -> str:
         adapters = self.data.get("adapters", {})
         entry = adapters.get(ch, {}) if isinstance(adapters, dict) else {}
@@ -3598,16 +3606,16 @@ class BridgeConsole:
         if not enabled:
             return status
         if ch == "qq":
-            admins = entry.get("admin_id") or []
+            admins = self._normalize_admin_list(entry.get("admin_id"))
             app_id = entry.get("app_id") or "未填 AppID"
             return f"{status} | AppID: {app_id} | 管理员 {len(admins)} 人"
         if ch == "onebot":
-            admins = entry.get("admin_id") or []
+            admins = self._normalize_admin_list(entry.get("admin_id"))
             base = entry.get("base_url") or "未填地址"
             trig = entry.get("group_trigger", constants.DEFAULT_ONEBOT_GROUP_TRIGGER)
             return f"{status} | {base} | 管理员 {len(admins)} 人 | 群模式: {trig}"
         if ch == "telegram":
-            admins = entry.get("admin_id") or []
+            admins = self._normalize_admin_list(entry.get("admin_id"))
             trig = entry.get("group_trigger", "at")
             proxy_mode = entry.get("proxy", "worker")
             return f"{status} | 代理: {proxy_mode} | 管理员 {len(admins)} 人 | 群模式: {trig}"
@@ -3892,24 +3900,29 @@ class BridgeConsole:
 
     def _daily_claim_for_channel(self, ch: str) -> None:
         adapters = self.data.setdefault("adapters", {})
-        entry = adapters.get(ch, {})
-        if not isinstance(entry, dict):
+        entry = adapters.get(ch)
+        if not isinstance(entry, dict) or _missing_required_credentials(ch, entry):
             print("⚠️  请先配置该渠道凭据。")
             return
-        net_cfg = ConfigLoader._network_from_raw(self.data)
+        try:
+            net_cfg = ConfigLoader._network_from_raw(self.data)
+        except Exception as exc:
+            print(f"❌ 全局网络配置无效，无法启动认领: {safe_error(exc)}")
+            return
         results = asyncio.run(_listen_and_claim_channels([ch], {ch: entry}, network=net_cfg))
         if ch not in results:
             print("ℹ️  未收到认领消息，配置未更改。")
             return
         uid, ctype, tid, _ = results[ch]
-        admins = list(entry.get("admin_id") or [])
+        admins = self._normalize_admin_list(entry.get("admin_id"))
         if uid not in admins and _prompt_bool(f"是否将用户 {uid} 添加为 {CHANNEL_LABELS[ch]} 管理员", True):
             admins.append(uid)
             entry["admin_id"] = admins
             self._modified = True
 
         wl = entry.setdefault("whitelist", {})
-        priv = list(wl.get("private") or [])
+        priv_raw = wl.get("private")
+        priv = list(priv_raw) if isinstance(priv_raw, list) else ([str(priv_raw)] if priv_raw else [])
         if uid not in priv:
             priv.append(uid)
             wl["private"] = priv
@@ -3938,27 +3951,30 @@ class BridgeConsole:
     def _probe_single_channel(self, ch: str) -> bool:
         adapters = self.data.get("adapters", {})
         entry = adapters.get(ch, {}) if isinstance(adapters, dict) else {}
-        if ch == "qq":
-            net_cfg = ConfigLoader._network_from_raw(self.data)
-            ok, msg = _probe_qq(entry.get("app_id", ""), entry.get("app_secret", ""), entry.get("proxy", "none"), net_cfg)
-        elif ch == "onebot":
-            net_cfg = ConfigLoader._network_from_raw(self.data)
-            ok, msg, _ = _probe_onebot(
-                entry.get("base_url", ""),
-                entry.get("access_token", ""),
-                entry.get("ws_url", ""),
-                entry.get("proxy", "none"),
-                net_cfg,
-            )
-        elif ch == "telegram":
-            net_cfg = ConfigLoader._network_from_raw(self.data)
-            ok, msg, _ = _probe_telegram(entry.get("bot_token", ""), entry.get("proxy", "worker"), net_cfg)
-        elif ch == "wechat":
-            status_text = _wechat_local_status_text(entry)
-            ok = status_text == "本地已登录"
-            msg = f"微信离线状态检查（不连接微信）: {status_text}"
-        else:
-            ok, msg = False, "未知渠道"
+        try:
+            if ch == "qq":
+                net_cfg = ConfigLoader._network_from_raw(self.data)
+                ok, msg = _probe_qq(entry.get("app_id", ""), entry.get("app_secret", ""), entry.get("proxy", "none"), net_cfg)
+            elif ch == "onebot":
+                net_cfg = ConfigLoader._network_from_raw(self.data)
+                ok, msg, _ = _probe_onebot(
+                    entry.get("base_url", ""),
+                    entry.get("access_token", ""),
+                    entry.get("ws_url", ""),
+                    entry.get("proxy", "none"),
+                    net_cfg,
+                )
+            elif ch == "telegram":
+                net_cfg = ConfigLoader._network_from_raw(self.data)
+                ok, msg, _ = _probe_telegram(entry.get("bot_token", ""), entry.get("proxy", "worker"), net_cfg)
+            elif ch == "wechat":
+                status_text = _wechat_local_status_text(entry)
+                ok = status_text == "本地已登录"
+                msg = f"微信离线状态检查（不连接微信）: {status_text}"
+            else:
+                ok, msg = False, "未知渠道"
+        except Exception as exc:
+            ok, msg = False, f"配置无效: {safe_error(exc)}"
         icon = "✅" if ok else "❌"
         print(f"  {icon} [{CHANNEL_LABELS[ch]}] {msg}")
         return ok
