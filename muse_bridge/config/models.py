@@ -414,8 +414,8 @@ class GatewayFeedConfig:
             raise ValueError("gateway.feed.targets must be an object")
         normalized: Dict[str, str] = {}
         for key, mode in self.targets.items():
-            if key not in {"qq", "onebot", "wechat"}:
-                raise ValueError("gateway.feed.targets keys must be qq, onebot, or wechat")
+            if key not in {"qq", "onebot", "wechat", "telegram"}:
+                raise ValueError("gateway.feed.targets keys must be qq, onebot, wechat, or telegram")
             if mode not in {"auto", "native", "chat"}:
                 raise ValueError("gateway.feed.targets values must be auto, native, or chat")
             normalized[key] = mode
@@ -442,9 +442,9 @@ class GatewayConfig:
         self.background_approval_push = value = value.strip()
         if value:
             platform, separator, target = value.partition(":")
-            if (platform not in {"qq", "onebot"} or not separator or not target.strip()
+            if (platform not in {"qq", "onebot", "telegram"} or not separator or not target.strip()
                     or target != target.strip() or ":" in target or any(c.isspace() for c in target)):
-                raise ValueError("gateway.background_approval_push must be qq:<admin id>, onebot:<admin id>, or empty")
+                raise ValueError("gateway.background_approval_push must be qq:<admin id>, onebot:<admin id>, telegram:<admin id>, or empty")
 
 
 @dataclasses.dataclass
@@ -760,6 +760,7 @@ class ConfigLoader:
             raise ValueError("adapters.telegram must be an object")
         telegram_cfg = TelegramConfig(
             **_chat_fields(tg_raw, TelegramConfig),
+            debug=tg_raw.get("debug", False),
             bot_token=tg_raw.get("bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN", ""),
             group_trigger=tg_raw.get("group_trigger", "at"),
             poll_timeout_s=tg_raw.get("poll_timeout_s", 30),
