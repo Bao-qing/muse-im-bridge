@@ -606,7 +606,7 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, DeliveryStatus.PARTIAL)
         self.assertEqual(len(result.receipts), 1)
         self.assertIn("exceeds upload limit (32 > 16 bytes)", result.reason)
-        adapter.client.download_url.assert_awaited_once_with("https://cdn.example.com/pic.jpg", 16)
+        adapter.client.download_url.assert_awaited_once_with("https://cdn.example.com/pic.jpg", 16, label="image")
         self.assertEqual([m for m, _ in self.requests], ["sendPhoto"])
 
     async def test_native_reaction_failure_never_falls_back_or_retries_unknown(self):

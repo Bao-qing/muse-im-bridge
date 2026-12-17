@@ -142,7 +142,7 @@ class TelegramClient:
                 raise
         return url.strip()
 
-    async def download_url(self, url: str, max_bytes: int) -> bytes:
+    async def download_url(self, url: str, max_bytes: int, *, label: str = "file") -> bytes:
         cap = min(max_bytes, UPLOAD_CAP)
         if cap <= 0 or not isinstance(url, str) or not url.strip():
             raise ValueError("Telegram external media has no usable URL or limit")
@@ -161,11 +161,11 @@ class TelegramClient:
                         raise TelegramAPIError("external media download", status=response.status_code)
                     length = response.headers.get("content-length", "")
                     if length.isascii() and length.isdecimal() and len(length) <= 20 and int(length) > cap:
-                        raise ValueError(f"Telegram media exceeds upload limit ({int(length)} > {cap} bytes)")
+                        raise ValueError(f"Telegram {label} exceeds upload limit ({int(length)} > {cap} bytes)")
                     data = bytearray()
                     async for chunk in response.aiter_bytes(chunk_size=65536):
                         if len(data) + len(chunk) > cap:
-                            raise ValueError(f"Telegram media exceeds upload limit (> {cap} bytes)")
+                            raise ValueError(f"Telegram {label} exceeds upload limit (>{cap} bytes)")
                         data.extend(chunk)
                     return bytes(data)
         except httpx.HTTPError:

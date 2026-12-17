@@ -215,12 +215,12 @@ class TelegramSender:
                     if type(known_size) is int and known_size > cap:
                         failures.append(f"Telegram {label} exceeds upload limit ({known_size} > {cap} bytes)")
                     else:
-                        failures.append(f"Telegram {label} exceeds upload limit (> {cap} bytes)")
+                        failures.append(f"Telegram {label} exceeds upload limit (>{cap} bytes)")
                     continue
                 data = descriptor.get("data")
                 if (not isinstance(data, (bytes, bytearray)) or not data) and isinstance(descriptor.get("url"), str):
                     try:
-                        data = await self.client.download_url(descriptor["url"], cap)
+                        data = await self.client.download_url(descriptor["url"], cap, label=label)
                     except (ValueError, TelegramAPIError) as exc:
                         failures.append(str(exc))
                         continue
