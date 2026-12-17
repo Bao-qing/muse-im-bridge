@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 from muse_bridge.adapters.base import BaseAdapter
 from muse_bridge.config.models import AccessRequestsConfig, MuseConfig, QQConfig
 from muse_bridge.core.delivery import DeliveryEnvelope, DeliveryReceipt, DeliveryResult, DeliveryStatus, reaction_as_delivery
-from muse_bridge.core.message import Attachment, InboundMessage, MessageSource
+from muse_bridge.core.message import Attachment, InboundMessage, InboundReaction, MessageSource
 from muse_bridge.gateway.muse_events import MuseEventPump
 from muse_bridge.gateway.runtime import UnifiedGateway
 from muse_bridge.muse.service import MuseService
@@ -720,6 +720,43 @@ class UnifiedGatewayCase(unittest.IsolatedAsyncioTestCase):
         await started.wait()
         await asyncio.wait_for(self.gateway.stop(), 3)
         self.assertTrue(self.gateway._stop_done.is_set())
+
+    async def test_inbound_reaction_ensure_baseline_does_not_deadlock(self):
+        from muse_bridge.gateway.outbound import OutboundDispatcher
+
+        driver, ctx = self.driver()
+        ctx.outbound_pusher.ensure_baseline = OutboundDispatcher.ensure_baseline.__get__(
+            ctx.outbound_pusher, OutboundDispatcher
+        )
+        ctx.session_mapper.bind("private", "u", "session-1")
+        ctx.outbound_pusher.reference_store.remember(
+            "session-1", "private", "u", "muse-1", [("id", "m-1")], "hello"
+        )
+        fake_client = MagicMock()
+        fake_client.__enter__.return_value = fake_client
+        fake_client.__exit__.return_value = False
+        fake_client.get_history.return_value = [
+            {
+                "role": "assistant",
+                "event_name": "message.assistant",
+                "message_id": "muse-1",
+                "seq": 1,
+                "reaction_emoji": None,
+            }
+        ]
+        self.service.create_client = MagicMock(return_value=fake_client)
+        self.service.toggle_reaction = MagicMock(return_value=["👍"])
+
+        event = InboundReaction(
+            event_id="ev-1",
+            source=MessageSource("qq", "private", "u", "u"),
+            message_ref=("id", "m-1"),
+            old_reactions=(),
+            new_reactions=("👍",),
+        )
+        result = await asyncio.wait_for(self.gateway.accept_reaction(driver, event), 3)
+        self.assertEqual(result, "handled")
+        self.service.toggle_reaction.assert_called_once_with("muse-1", "👍")
 
     def test_platform_modules_do_not_import_business_services(self):
         root = Path(__file__).resolve().parents[1] / "muse_bridge" / "adapters"

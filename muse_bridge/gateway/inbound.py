@@ -143,8 +143,8 @@ class InboundPipeline:
         if not await asyncio.to_thread(ctx.muse_service.token_manager.has_credentials):
             return "ignored"
         muse_mid = reference.muse_id
+        await ctx.outbound_pusher.ensure_baseline(session_id)
         async with ctx.outbound_pusher.reaction_lock(session_id, muse_mid):
-            await ctx.outbound_pusher.ensure_baseline(session_id)
             state = ctx.outbound_pusher.reference_store.reaction_state(session_id, muse_mid)
             prev_seq, current = state if state is not None else (0, [])
             changed = False
