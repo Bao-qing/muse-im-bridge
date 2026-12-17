@@ -146,6 +146,10 @@ class UnifiedGateway:
         new_ctx = ChannelContext(adapter, self, config=config, seed_main=seed_main)
         with self._contexts_lock:
             self.contexts[adapter] = new_ctx
+        if current is not None:
+            self.muse_service.interactions.unregister_namespace(current.outbound_pusher)
+            if self.events is not None:
+                self.events.drop_context(current)
         self._contexts_ready.set()
 
     def session_lock(self, sid):

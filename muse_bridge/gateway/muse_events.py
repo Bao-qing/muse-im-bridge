@@ -50,6 +50,12 @@ class MuseEventPump(OutboundDispatcher):
             await asyncio.gather(*self._workers.values(), return_exceptions=True)
             self._workers.clear()
 
+    def drop_context(self, ctx):
+        worker = self._workers.pop(ctx, None)
+        self._queues.pop(ctx, None)
+        if worker is not None and not worker.done():
+            worker.cancel()
+
     async def _hydrate_and_dispatch(self, sid, hist, is_initial_gate):
         self._gated.add(sid)
         for ctx in self.gateway.contexts_snapshot():
@@ -57,7 +63,8 @@ class MuseEventPump(OutboundDispatcher):
                 continue
             ctx.outbound_pusher._using_push_stream = True
             queue = self._queues.setdefault(ctx, asyncio.Queue(maxsize=64))
-            if ctx not in self._workers:
+            worker = self._workers.get(ctx)
+            if worker is None or worker.done():
                 self._workers[ctx] = asyncio.create_task(self._worker(ctx, queue))
             queue.put_nowait((sid, hist))
 
