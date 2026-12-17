@@ -1132,6 +1132,15 @@ class TestManageConsoleAndWizardV2(unittest.TestCase):
             console._daily_claim_for_channel("qq")
         self.assertEqual(console.data["adapters"]["qq"]["admin_id"], ["OPENID_1", "OPENID_2"])
 
+    def test_probe_onebot_fails_when_http_fails_even_if_ws_ok(self):
+        import manage
+
+        with mock.patch("muse_bridge.adapters.onebot.client.OneBotClient.get_login_info", side_effect=OSError("refused")), \
+             mock.patch("manage._probe_onebot_ws_async", new=mock.AsyncMock(return_value=(True, "WS 握手成功"))):
+            ok, msg, _ = manage._probe_onebot("http://127.0.0.1:3000", "", "ws://127.0.0.1:3001")
+        self.assertFalse(ok)
+        self.assertIn("HTTP API 不可达", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

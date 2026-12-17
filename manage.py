@@ -687,7 +687,7 @@ async def _probe_onebot_ws_async(
     try:
         import websockets
     except ImportError:
-        return True, "未安装 websockets，跳过 WS 探测"
+        return False, "未安装 websockets，无法探测 WS"
 
     from muse_bridge.adapters.onebot.gateway import connect_url
 
@@ -749,7 +749,7 @@ def _probe_onebot(
     if http_ok and not ws_ok:
         return False, f"HTTP 正常 ({http_msg})，但 WebSocket 连接失败 ({ws_msg})；请确认 NapCat 已开启正向 WS 且端口/Token 一致", info
     if not http_ok and ws_ok:
-        return True, f"WS 连接正常（HTTP 探测未返回: {http_msg}）", info
+        return False, f"WS 连接正常，但 HTTP API 不可达 ({http_msg})；出站回复依赖 HTTP 接口", info
     return False, f"HTTP 失败 ({http_msg})；WS 失败 ({ws_msg})", info
 
 
