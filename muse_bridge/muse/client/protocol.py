@@ -34,7 +34,10 @@ def _read_varint(data: bytes, pos: int):
     result = 0
     shift = 0
     n = 0
+    length = len(data)
     while True:
+        if pos + n >= length:
+            raise ValueError("truncated varint")
         b = data[pos + n]
         result |= (b & 0x7F) << shift
         n += 1
@@ -49,7 +52,8 @@ def pb_parse(data: bytes):
     """Parse into {field: [(wire, value)]}; value is int for varint, bytes for LEN."""
     out = {}
     pos = 0
-    while pos < len(data):
+    length = len(data)
+    while pos < length:
         tag, n = _read_varint(data, pos)
         pos += n
         field, wire = tag >> 3, tag & 7
@@ -59,12 +63,18 @@ def pb_parse(data: bytes):
         elif wire == 2:
             ln, n = _read_varint(data, pos)
             pos += n
+            if ln < 0 or pos + ln > length:
+                raise ValueError("truncated length-delimited field")
             val = data[pos:pos + ln]
             pos += ln
         elif wire == 5:
+            if pos + 4 > length:
+                raise ValueError("truncated 32-bit field")
             val = data[pos:pos + 4]
             pos += 4
         elif wire == 1:
+            if pos + 8 > length:
+                raise ValueError("truncated 64-bit field")
             val = data[pos:pos + 8]
             pos += 8
         else:
@@ -197,6 +207,9 @@ def unwrap_service_response(full: bytes) -> bytes:
 class ChunkReassembler:
     """Reassemble NoiseTransportFrame chunks by chunk_id into ServiceFrames."""
 
+    MAX_PENDING = 256
+    MAX_CHUNKS = 10000
+
     def __init__(self):
         self.pending = {}
 
@@ -207,9 +220,21 @@ class ChunkReassembler:
         idx = f.get(2, [(0, 0)])[0][1]
         total = f.get(3, [(0, 1)])[0][1]
         payload = f.get(4, [(2, b"")])[0][1]
+        if not isinstance(idx, int) or not isinstance(total, int) or not isinstance(payload, bytes):
+            raise ValueError("invalid chunk header")
         if total <= 1:
             return payload
-        slot = self.pending.setdefault(cid, {"total": total, "parts": {}})
+        if total > self.MAX_CHUNKS or not (0 <= idx < total):
+            raise ValueError(f"invalid chunk index {idx}/{total}")
+        slot = self.pending.get(cid)
+        if slot is None:
+            while len(self.pending) >= self.MAX_PENDING:
+                self.pending.pop(next(iter(self.pending)))
+            slot = {"total": total, "parts": {}}
+            self.pending[cid] = slot
+        elif slot["total"] != total:
+            self.pending.pop(cid, None)
+            raise ValueError("mismatched chunk total")
         slot["parts"][idx] = payload
         if len(slot["parts"]) >= total:
             out = b"".join(slot["parts"][i] for i in range(total))
