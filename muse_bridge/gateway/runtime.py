@@ -59,12 +59,21 @@ class UnifiedGateway:
         return adapter
 
     @staticmethod
-    def _state_paths(config):
+    def _chat_state_paths(config):
         paths = [getattr(config, name, None) for name in
                  ("routes_file", "session_map_file", "delivered_file", "push_state_file")]
         access = getattr(config, "access_requests", None)
         paths.append(getattr(access, "state_file", None))
         return {os.path.normcase(str(Path(path).resolve())) for path in paths if path}
+
+    @classmethod
+    def _state_paths(cls, config):
+        paths = cls._chat_state_paths(config)
+        qzone = getattr(config, "qzone_feed", None)
+        qzone_state = getattr(qzone, "state_file", None)
+        if qzone_state:
+            paths.add(os.path.normcase(str(Path(qzone_state).resolve())))
+        return paths
 
     def _account_config(self, adapter):
         """Claim a legacy shard once; switching accounts never overwrites it."""
@@ -75,7 +84,7 @@ class UnifiedGateway:
         identity = [adapter.name, adapter.account_identity()]
         if not path.exists():
             claim = identity
-            if adapter.name == "onebot" and any(Path(value).is_file() for value in self._state_paths(config)):
+            if adapter.name == "onebot" and any(Path(value).is_file() for value in self._chat_state_paths(config)):
                 # A URL does not identify the logged-in account. Legacy OneBot
                 # reference metadata can prove ownership; otherwise preserve the
                 # old files and start a new account shard, never silently adopt.
@@ -105,6 +114,9 @@ class UnifiedGateway:
         access = getattr(config, "access_requests", None)
         if access is not None:
             changes["access_requests"] = dataclasses.replace(access, state_file=str(access.state_file) + "." + suffix)
+        qzone = getattr(config, "qzone_feed", None)
+        if qzone is not None and getattr(qzone, "state_file", None):
+            changes["qzone_feed"] = dataclasses.replace(qzone, state_file=str(qzone.state_file) + "." + suffix)
         return dataclasses.replace(config, **changes)
 
     def contexts_snapshot(self):
