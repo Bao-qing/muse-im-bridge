@@ -285,10 +285,17 @@ def _validate_proxy_url(raw: str) -> Optional[str]:
     val = (raw or "").strip()
     if not val or val.lower() in ("none", "clear", "direct", "无", "直连"):
         return None
-    if not val.startswith("http://") and not val.startswith("https://"):
+    if "://" not in val:
         val = "http://" + val
     parsed = urlsplit(val)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.port == 0:
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.port == 0
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ValueError("代理地址格式无效，请输入如 http://127.0.0.1:7890 的 HTTP(S) 地址")
     return val
 
