@@ -558,6 +558,39 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await adapter.deliver_reaction(env)).status, DeliveryStatus.REJECTED)
         self.assertEqual(self.requests, [])
 
+    async def test_multi_emoji_reaction_delta_updates_native_or_falls_back(self):
+        adapter = self.adapter()
+        self.responses["setMessageReaction"] = [ok(True), ok(True)]
+        # Adding a second native emoji updates Telegram's single native slot to the newly added emoji
+        env_add_native = ReactionEnvelope(
+            "multi-add-native", "private", str(USER_ID), ("id", "123:42"),
+            ("👍", "❤️"), added=("❤️",),
+        )
+        self.assertTrue((await adapter.deliver_reaction(env_add_native)).confirmed)
+        self.assertEqual(self.requests[-1], ("setMessageReaction", {
+            "chat_id": USER_ID, "message_id": 42,
+            "reaction": [{"type": "emoji", "emoji": "❤️"}],
+        }))
+
+        # Adding an unsupported emoji alongside an existing native one falls back to text delivery
+        env_add_unsupported = ReactionEnvelope(
+            "multi-add-unsupported", "private", str(USER_ID), ("id", "123:42"),
+            ("👍", "🫶"), added=("🫶",),
+        )
+        self.assertTrue((await adapter.deliver_reaction(env_add_unsupported)).confirmed)
+        self.assertEqual(self.requests[-1], ("sendMessage", {"chat_id": USER_ID, "text": "🫶"}))
+
+        # Removing one native emoji while two remain sets the latest remaining native emoji
+        env_rm = ReactionEnvelope(
+            "multi-rm", "private", str(USER_ID), ("id", "123:42"),
+            ("👍", "🔥"), removed=("❤️",), is_removal=True,
+        )
+        self.assertTrue((await adapter.deliver_reaction(env_rm)).confirmed)
+        self.assertEqual(self.requests[-1], ("setMessageReaction", {
+            "chat_id": USER_ID, "message_id": 42,
+            "reaction": [{"type": "emoji", "emoji": "🔥"}],
+        }))
+
     async def test_native_reaction_failure_never_falls_back_or_retries_unknown(self):
         adapter = self.adapter()
         self.responses["setMessageReaction"] = [reject(400), ok(False), httpx.ReadTimeout(TOKEN)]
