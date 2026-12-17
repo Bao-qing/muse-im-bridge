@@ -31,6 +31,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from muse_bridge.config import constants
+from muse_bridge.core.state_file import atomic_json_write
 from muse_bridge.config.models import (
     AccessRequestsConfig,
     ApprovalConfig,
@@ -317,10 +318,7 @@ def _backup_config_file(file_path: str) -> Optional[str]:
 
 
 def _save_json_file(file_path: str, data: dict) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    atomic_json_write(file_path, data)
 
 
 def _load_json_file(file_path: str) -> dict:
@@ -3301,7 +3299,8 @@ class FirstRunWizard:
             print(f"📦 已将原有配置文件备份至: {backup_path}")
 
         # 确定主会话与 Muse 节点（保留已有非向导字段）
-        existing_muse = self.existing_data.get("muse", {}) if self.preserve_muse else {}
+        raw_existing_muse = self.existing_data.get("muse") if self.preserve_muse else {}
+        existing_muse = raw_existing_muse if isinstance(raw_existing_muse, dict) else {}
         main_session_id = existing_muse.get("session_id") or str(uuid.uuid4())
         muse_section: Dict[str, Any] = {
             "cookies_file": existing_muse.get("cookies_file") or "cookies.json",
@@ -3309,7 +3308,7 @@ class FirstRunWizard:
             "session_id": main_session_id,
             "proxy": self.muse_proxy,
         }
-        for keep_key in ("host", "client_ip", "timezone", "approval"):
+        for keep_key in ("vm_id", "host", "client_ip", "timezone", "approval"):
             if keep_key in existing_muse:
                 muse_section[keep_key] = copy.deepcopy(existing_muse[keep_key])
 
