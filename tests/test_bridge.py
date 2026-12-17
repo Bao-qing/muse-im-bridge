@@ -111,6 +111,29 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.qq.ws_guid, "CUSTOM_GUID_123")
             self.assertEqual(cfg.qq.user_agent, "CustomBot/1.0")
 
+    def test_explicit_missing_config_and_invalid_types_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "does_not_exist.json")
+            with self.assertRaises(FileNotFoundError):
+                ConfigLoader.load(missing)
+
+            bad_bool = os.path.join(tmp, "bad_bool.json")
+            with open(bad_bool, "w", encoding="utf-8") as f:
+                json.dump({"adapters": {"qq": {"admin_only": "false"}}}, f)
+            with self.assertRaises(ValueError):
+                ConfigLoader.load(bad_bool)
+
+            bad_chunks = os.path.join(tmp, "bad_chunks.json")
+            with open(bad_chunks, "w", encoding="utf-8") as f:
+                json.dump({"adapters": {"qq": {"max_chunks": 0}}}, f)
+            with self.assertRaises(ValueError):
+                ConfigLoader.load(bad_chunks)
+
+            bool_admin = os.path.join(tmp, "bool_admin.json")
+            with open(bool_admin, "w", encoding="utf-8") as f:
+                json.dump({"adapters": {"qq": {"admin_id": True}}}, f)
+            self.assertEqual(ConfigLoader.load(bool_admin).qq.admin_id, [])
+
 
 class TestMessageAndSplitter(unittest.TestCase):
     def test_split_markdown_fences_preserved(self):

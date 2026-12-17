@@ -172,11 +172,17 @@ class ConversationConfig:
 
     def __post_init__(self):
         self.proxy = validate_proxy_mode(self.proxy, self.section)
-        for name in ("credentials_in_place", "approvals_in_place", "reaction_quote"):
+        for name in ("enabled", "debug", "catch_up_enabled",
+                     "credentials_in_place", "approvals_in_place", "reaction_quote"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{self.section}.{name} must be a boolean")
         if type(self.reconnect_max_retries) is not int or self.reconnect_max_retries < 0:
             raise ValueError(f"{self.section}.reconnect_max_retries must be a non-negative integer")
+        for name in ("chunk_chars", "max_chunks", "max_image_bytes", "max_file_bytes",
+                     "max_video_bytes", "max_video_upload_bytes", "download_timeout_s"):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{self.section}.{name} must be a positive integer")
 
 
 @dataclasses.dataclass
@@ -195,7 +201,7 @@ class ChatConfig(ConversationConfig):
 
     def __post_init__(self):
         super().__post_init__()
-        for name in ("seed_main_session", "unbound_push_to_admin", "allow_all_private",
+        for name in ("seed_main_session", "admin_only", "unbound_push_to_admin", "allow_all_private",
                      "allow_all_group", "group_sender_info"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{self.section}.{name} must be a boolean")
@@ -534,19 +540,26 @@ class ConfigLoader:
                     target_path = name
                     break
 
-        if target_path and os.path.exists(target_path):
-            with open(target_path, "r", encoding="utf-8") as f:
-                try:
-                    raw_data = json.load(f)
-                except Exception as e:
-                    raise RuntimeError(f"failed to parse config JSON in {target_path}: {e}")
+        if target_path:
+            if not os.path.exists(target_path):
+                if config_path:
+                    raise FileNotFoundError(f"Config file not found: {target_path}")
+            else:
+                with open(target_path, "r", encoding="utf-8") as f:
+                    try:
+                        raw_data = json.load(f)
+                    except Exception as e:
+                        raise RuntimeError(f"failed to parse config JSON in {target_path}: {e}")
+                if not isinstance(raw_data, dict):
+                    raise ValueError(f"Config root in {target_path} must be a JSON object")
 
         # If user has a const.json, merge as base
         if os.path.exists("const.json"):
             try:
                 with open("const.json", "r", encoding="utf-8") as f:
                     const_data = json.load(f)
-                    raw_data = cls._deep_merge(const_data, raw_data)
+                    if isinstance(const_data, dict):
+                        raw_data = cls._deep_merge(const_data, raw_data)
             except Exception:
                 pass
 
@@ -574,6 +587,8 @@ class ConfigLoader:
         if values.keys() - fields:
             raise ValueError("adapters.wechat contains unknown configuration fields")
         overrides = raw_data.get("overrides", {})
+        if not isinstance(overrides, dict):
+            raise ValueError("overrides must be an object")
         if not isinstance(overrides, dict):
             raise ValueError("overrides must be an object")
         # Preserve raw types: unlike legacy adapters no bool()/int() coercion.
@@ -620,6 +635,8 @@ class ConfigLoader:
         network_cfg = cls._network_from_raw(raw_data)
         wechat_cfg = cls._wechat_from_raw(raw_data)
         overrides = raw_data.get("overrides", {})
+        if not isinstance(overrides, dict):
+            raise ValueError("overrides must be an object")
 
         def _get_val(section: dict, key: str, default: Any) -> Any:
             if key in overrides and overrides[key] is not None:
@@ -658,10 +675,10 @@ class ConfigLoader:
         def _chat_fields(raw: dict, cls) -> Dict[str, Any]:
             defaults = {f.name: (f.default if f.default is not dataclasses.MISSING else f.default_factory())
                         for f in dataclasses.fields(cls)}
-            admin_raw = raw.get("admin_id") or []
+            admin_raw = raw.get("admin_id")
             if isinstance(admin_raw, list):
-                admin_ids = [str(a) for a in admin_raw if a]
-            elif isinstance(admin_raw, (str, int)) and admin_raw:
+                admin_ids = [str(a) for a in admin_raw if a is not None and not isinstance(a, bool) and str(a).strip()]
+            elif isinstance(admin_raw, (str, int)) and not isinstance(admin_raw, bool) and str(admin_raw).strip():
                 admin_ids = [str(admin_raw)]
             else:
                 admin_ids = []
@@ -674,19 +691,27 @@ class ConfigLoader:
                 state_file=access_raw.get("state_file", defaults["access_requests"].state_file),
             )
 
-            def _int(key: str) -> int:
-                return int(_get_val(raw, key, defaults[key]))
+            def _num(key: str) -> Any:
+                return _get_val(raw, key, defaults[key])
 
             val_grp = _get_val(raw, "allow_all_group", None)
             if val_grp is None:
                 val_grp = _get_val(raw, "allow_all_groups", constants.DEFAULT_ALLOW_ALL_GROUP)
+
+            bindings_raw = raw.get("session_bindings")
+            if bindings_raw is None:
+                bindings_raw = {}
+            elif not isinstance(bindings_raw, dict):
+                raise ValueError(f"{cls.section}.session_bindings must be an object")
+            hot_window = raw.get("session_hot_window_s", 45)
+            sweep_s = raw.get("session_sweep_s", 60)
 
             return dict(
                 access_requests=access_cfg,
                 enabled=raw.get("enabled", defaults["enabled"]),
                 proxy=raw.get("proxy", defaults["proxy"]),
                 admin_id=admin_ids,
-                admin_only=bool(_get_val(raw, "admin_only", constants.DEFAULT_ADMIN_ONLY)),
+                admin_only=_get_val(raw, "admin_only", constants.DEFAULT_ADMIN_ONLY),
                 seed_main_session=_get_val(raw, "seed_main_session", defaults["seed_main_session"]),
                 unbound_push_to_admin=_get_val(raw, "unbound_push_to_admin",
                                                constants.DEFAULT_UNBOUND_PUSH_TO_ADMIN),
@@ -698,18 +723,18 @@ class ConfigLoader:
                                            constants.DEFAULT_ALLOW_ALL_PRIVATE),
                 allow_all_group=val_grp,
                 group_sender_info=_get_val(raw, "group_sender_info", True),
-                whitelist=raw.get("whitelist") or {},
+                whitelist=raw.get("whitelist") if raw.get("whitelist") is not None else {},
                 delivered_file=raw.get("delivered_file", defaults["delivered_file"]),
                 session_map_file=raw.get("session_map_file", defaults["session_map_file"]),
                 session_bindings={
-                    str(k): str(v) for k, v in (raw.get("session_bindings") or {}).items() if k and v
+                    str(k): str(v) for k, v in bindings_raw.items() if k and v
                 },
-                session_hot_window_s=int(raw.get("session_hot_window_s", 45)),
-                session_sweep_s=int(raw.get("session_sweep_s", 60)),
+                session_hot_window_s=hot_window if type(hot_window) is int else int(hot_window) if isinstance(hot_window, str) and hot_window.isdigit() else 45,
+                session_sweep_s=sweep_s if type(sweep_s) is int else int(sweep_s) if isinstance(sweep_s, str) and sweep_s.isdigit() else 60,
                 push_state_file=raw.get("push_state_file", defaults["push_state_file"]),
                 routes_file=raw.get("routes_file", defaults["routes_file"]),
-                catch_up_enabled=bool(_get_val(raw, "catch_up_enabled", constants.DEFAULT_CATCH_UP_ENABLED)),
-                **{key: _int(key) for key in (
+                catch_up_enabled=_get_val(raw, "catch_up_enabled", constants.DEFAULT_CATCH_UP_ENABLED),
+                **{key: _num(key) for key in (
                     "catch_up_window_s", "catch_up_max_messages", "recheck_sleep_s",
                     "reconnect_max_retries", "in_flight_ttl_s",
                     "processing_ttl_s", "chunk_chars", "max_chunks", "max_image_bytes", "max_file_bytes",
@@ -718,6 +743,8 @@ class ConfigLoader:
             )
 
         q_raw = adapters_raw.get("qq") or raw_data.get("qq_official") or raw_data.get("qq") or {}
+        if not isinstance(q_raw, dict):
+            raise ValueError("adapters.qq must be an object")
         qq_cfg = QQConfig(
             **_chat_fields(q_raw, QQConfig),
             app_id=str(q_raw.get("app_id") or os.environ.get("QQ_APP_ID") or ""),
@@ -736,6 +763,8 @@ class ConfigLoader:
 
         # 3. OneBot config. The token may come from the environment instead of the file.
         ob_raw = adapters_raw.get("onebot") or raw_data.get("onebot") or {}
+        if not isinstance(ob_raw, dict):
+            raise ValueError("adapters.onebot must be an object")
         feed_raw = ob_raw.get("qzone_feed", {})
         feed_fields = {f.name for f in dataclasses.fields(QzoneFeedConfig)}
         if not isinstance(feed_raw, dict) or feed_raw.keys() - feed_fields:
@@ -743,7 +772,7 @@ class ConfigLoader:
         ob_cfg = OneBotConfig(
             qzone_feed=QzoneFeedConfig(**feed_raw),
             **_chat_fields(ob_raw, OneBotConfig),
-            debug=bool(ob_raw.get("debug", False)),
+            debug=ob_raw.get("debug", False),
             base_url=str(ob_raw.get("base_url") or os.environ.get("ONEBOT_BASE_URL") or ""),
             access_token=str(ob_raw.get("access_token") or os.environ.get("ONEBOT_ACCESS_TOKEN") or ""),
             ws_url=str(ob_raw.get("ws_url") or os.environ.get("ONEBOT_WS_URL") or ""),
