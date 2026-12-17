@@ -214,7 +214,7 @@ class InboundPipeline:
         if not chat_session_id:
             chat_session_id = "（尚未创建，发送第一条消息后自动建立）"
         try:
-            if cmd_name not in ("help", "__help__", "__usage_hint__", "new"):
+            if cmd_name not in ("help", "__help__", "__usage_hint__", "new", "current"):
                 client = await asyncio.to_thread(ctx.muse_service.create_client)
                 await asyncio.to_thread(client.connect)
             # Persistence is handled by SessionMapper.bind
