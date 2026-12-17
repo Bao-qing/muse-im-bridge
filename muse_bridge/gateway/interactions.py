@@ -214,10 +214,13 @@ class ChatInteractions:
 
             # Only this chat's foreground approval gate owns ordinary input.
             # Pushing or listing background/other-session cards never enters it.
-            queue = self.approval_queue(session_id)
-            if queue:
+            if self.pending(session_id):
                 reply = APPROVAL_REPLY.fullmatch(content.strip())
                 if reply:
+                    queue = self.approval_queue(session_id)
+                    if not queue:
+                        await self.reply(owner, "当前没有待处理审批。", msg_id)
+                        return True
                     number = reply.group(1) or reply.group(3)
                     head = queue[0]
                     suffix = " 全部" if reply.group(2) or reply.group(3) else ""
