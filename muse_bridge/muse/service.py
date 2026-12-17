@@ -138,9 +138,8 @@ class MuseService:
             return fetch_feed(client, limit)
 
     def prepare_feed_images(self, post, max_bytes=10 * 1024 * 1024):
-        from .feed import resolve_feed_images, _MEDIA_PATH
-        from urllib.parse import urlsplit
-        if not any(_MEDIA_PATH.fullmatch(urlsplit(source).path) for source in post.images):
+        from .feed import is_private_feed_media, resolve_feed_images
+        if not any(is_private_feed_media(source) for source in post.images):
             return list(post.images)
         with self.create_client() as client:
             client.connect()

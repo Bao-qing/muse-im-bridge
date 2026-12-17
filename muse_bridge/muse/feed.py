@@ -147,6 +147,16 @@ def fetch_feed(client, limit):
     return FeedPage(f"{client.host}:{client.vm_id}:{prompt_id or ''}", posts[:limit])
 
 
+def is_private_feed_media(source: str) -> bool:
+    parsed = urlsplit(source)
+    if not _MEDIA_PATH.fullmatch(parsed.path):
+        return False
+    if not parsed.scheme and not parsed.netloc:
+        return True
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return parsed.scheme == "https" and (host == "muse.ai" or host.endswith(".muse.ai"))
+
+
 def resolve_feed_images(client, post, max_bytes):
     """Resolve authenticated unit media locally; never give Noise URLs to OneBot.
 
@@ -159,14 +169,14 @@ def resolve_feed_images(client, post, max_bytes):
         if _image_url(source) is None:
             raise ValueError("Unsupported Muse feed image source")
         parsed = urlsplit(source)
-        match = _MEDIA_PATH.fullmatch(parsed.path)
+        match = _MEDIA_PATH.fullmatch(parsed.path) if is_private_feed_media(source) else None
         if not match:
             images.append(source)
             continue
         unit_id, handle = (unquote(part) for part in match.groups())
-        if unit_id != post.id or not handle or any(part in {".", ".."} for part in handle.split("/")):
+        if unit_id != post.id or not handle or any(part in {"", ".", ".."} for part in handle.split("/")):
             raise ValueError("Invalid Muse feed media path")
-        path = "/api/feed/units/" + quote(unit_id, safe="") + "/media/" + quote(handle, safe="")
+        path = "/api/feed/units/" + quote(unit_id, safe="") + "/media/" + quote(handle, safe="/")
         if parsed.query:
             path += "?" + parsed.query
         raw = client.request("GET", path, include_content_type=False, service="daemon")
