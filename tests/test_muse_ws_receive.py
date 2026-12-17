@@ -225,5 +225,47 @@ class MuseWSReceiveTests(unittest.TestCase):
         self.assertEqual(sock.sent[1], b"\x82\x85mask" + bytes(b ^ b"mask"[i % 4] for i, b in enumerate(b"hello")))
 
 
+class MuseClientDisconnectTests(unittest.TestCase):
+    def test_connection_lost_closes_dead_socket_so_wait_turn_reconnects(self):
+        from muse_bridge.muse.client.client import MuseClient
+        from muse_bridge.muse.client.errors import ConnectionLost
+
+        client = MuseClient("tok", "notary", "vm-1")
+        dead_ws = unittest.mock.MagicMock()
+        dead_ws.recv.side_effect = ConnectionResetError("reset")
+        client._ws = dead_ws
+        client._recv_cs = unittest.mock.MagicMock()
+
+        with self.assertRaises(ConnectionLost):
+            client._read_stream_to_end(1, timeout=1.0)
+        self.assertIsNone(client._ws)
+        dead_ws.close.assert_called_once()
+
+        # Subsequent wait_turn should recover by reconnecting after ConnectionLost
+        connect_calls = []
+
+        def fake_connect():
+            connect_calls.append(1)
+            client._ws = unittest.mock.MagicMock()
+
+        attempts = [0]
+
+        def fake_history(sid, limit=30):
+            client._ensure_connected()
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise ConnectionLost("stale")
+            return [
+                {"role": "user", "event_name": "message.user", "message_id": "u1", "seq": 1, "display_text": "hi"},
+                {"role": "assistant", "event_name": "message.assistant", "message_id": "a1", "seq": 2, "display_text": "ok"},
+            ]
+
+        client.connect = fake_connect
+        client.get_history = fake_history
+        turn = client.wait_turn("sid-1", "hi", sent_mid="u1", timeout=5, poll_interval=0.01, quiet_polls=1)
+        self.assertEqual(turn.text, "ok")
+        self.assertEqual(len(connect_calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

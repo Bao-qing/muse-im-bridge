@@ -168,10 +168,12 @@ class PushSubscription:
             except TimeoutError:
                 continue
             except Exception as e:
+                self._client.close()
                 raise ConnectionLost(f"push stream lost: {e}") from e
             try:
                 pt = self._client._recv_cs.decrypt(frame)
             except Exception as e:
+                self._client.close()
                 raise ConnectionLost(f"push decrypt failed: {e}") from e
             full = self._client._reasm.feed(pt)
             if full is None:
@@ -253,10 +255,12 @@ class MuseClient:
             except TimeoutError:
                 continue
             except Exception as e:
+                self.close()
                 raise ConnectionLost(f"push stream lost: {e}") from e
             try:
                 pt = self._recv_cs.decrypt(frame)
             except Exception as e:
+                self.close()
                 raise ConnectionLost(f"push decrypt failed: {e}") from e
             full = self._reasm.feed(pt)
             if full is None:
@@ -343,12 +347,14 @@ class MuseClient:
                 _, frame = self._ws.recv(
                     timeout=min(20, max(0.05, deadline - time.time())))
             except ConnectionError as e:
+                self.close()
                 raise ConnectionLost(f"gateway connection lost: {e}") from e
             except Exception:
                 continue
             try:
                 pt = self._recv_cs.decrypt(frame)
             except Exception as e:
+                self.close()
                 raise ConnectionLost(f"transport decrypt failed: {e}") from e
             full = self._reasm.feed(pt)
             if full is None:
@@ -390,6 +396,7 @@ class MuseClient:
             for frame in chunked_transport_frames(env):
                 self._ws.send(self._send_cs.encrypt(frame))
         except ConnectionError as e:
+            self.close()
             raise ConnectionLost(f"gateway send failed: {e}") from e
         status, chunks = self._read_stream_to_end(seq, timeout)
         if status is None:
@@ -840,6 +847,7 @@ class MuseClient:
         try:
             self._ws.send(self._send_cs.encrypt(transport_frame(env)))
         except ConnectionError as e:
+            self.close()
             raise ConnectionLost(f"gateway send failed: {e}") from e
         buf = b""
         deadline = time.time() + timeout
@@ -888,12 +896,14 @@ class MuseClient:
                 _, frame = self._ws.recv(
                     timeout=min(10, max(0.1, deadline - time.time())))
             except ConnectionError as e:
+                self.close()
                 raise ConnectionLost(f"gateway connection lost: {e}") from e
             except Exception:
                 continue
             try:
                 pt = self._recv_cs.decrypt(frame)
             except Exception as e:
+                self.close()
                 raise ConnectionLost(f"transport decrypt failed: {e}") from e
             full = self._reasm.feed(pt)
             if full is None:
@@ -1056,7 +1066,12 @@ class MuseClient:
                 raise TurnCancelled("wait cancelled by newer message")
             try:
                 events = self.get_history(session_id)
-            except (RPCError, ConnectionLost, MuseError) as e:
+            except ConnectionLost as e:
+                self.close()
+                log(f"history poll failed ({e}); retry")
+                time.sleep(poll_interval)
+                continue
+            except (RPCError, MuseError) as e:
                 log(f"history poll failed ({e}); retry")
                 time.sleep(poll_interval)
                 continue
