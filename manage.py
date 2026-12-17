@@ -2848,7 +2848,7 @@ def _configure_wechat_guided(
             print("ℹ️  已启用微信适配器，之后可随时在控制台的「账号登录」或运行 python main.py --wechat-login 扫码。")
             return "ready", current, "已启用（待扫码）"
         elif choice == "5":
-            editor = FullConfigEditor({"adapters": {"wechat": current}})
+            editor = FullConfigEditor({"network": net, "adapters": {"wechat": current}})
             editor._edit_wechat_category()
             current = editor.data["adapters"].get("wechat", current)
         elif choice == "6":
@@ -3721,12 +3721,15 @@ class BridgeConsole:
         missing = _missing_required_credentials(ch, entry)
 
         if ch == "wechat":
-            net_data = self.data.setdefault("network", {})
+            net_base = self.data.get("network") if isinstance(self.data.get("network"), dict) else {}
             if missing:
                 print("⚠️  微信尚未检测到本地登录账号。")
                 if _prompt_bool("是否现在进入微信配置 / 扫码登录？（选 N 取消启用）", True):
-                    status, cfg, _ = _configure_wechat_guided(entry, network_data=net_data)
+                    net_draft = copy.deepcopy(net_base)
+                    status, cfg, _ = _configure_wechat_guided(entry, network_data=net_draft)
                     if status in ("ready", "unverified") and cfg is not None:
+                        if net_draft != net_base:
+                            self.data["network"] = net_draft
                         adapters["wechat"] = cfg
                         self._ensure_qq_explicit_state()
                         self._modified = True
@@ -3737,8 +3740,11 @@ class BridgeConsole:
                     print("已取消启用微信适配器。")
                 return
             if _prompt_bool("已检测到微信本地登录态，启用前是否需要重新配置或重新扫码", False):
-                status, cfg, _ = _configure_wechat_guided(entry, network_data=net_data)
+                net_draft = copy.deepcopy(net_base)
+                status, cfg, _ = _configure_wechat_guided(entry, network_data=net_draft)
                 if status in ("ready", "unverified") and cfg is not None:
+                    if net_draft != net_base:
+                        self.data["network"] = net_draft
                     adapters["wechat"] = cfg
                     self._ensure_qq_explicit_state()
                     self._modified = True
@@ -3822,9 +3828,12 @@ class BridgeConsole:
                     except Exception:
                         print("❌ 无法读取本地微信状态。")
                 elif act == "4":
-                    net_data = self.data.setdefault("network", {})
-                    status, cfg, _ = _configure_wechat_guided(entry, network_data=net_data)
+                    net_base = self.data.get("network") if isinstance(self.data.get("network"), dict) else {}
+                    net_draft = copy.deepcopy(net_base)
+                    status, cfg, _ = _configure_wechat_guided(entry, network_data=net_draft)
                     if status in ("ready", "unverified") and cfg is not None:
+                        if net_draft != net_base:
+                            self.data["network"] = net_draft
                         adapters["wechat"] = cfg
                         self._ensure_qq_explicit_state()
                         self._modified = True
@@ -3876,17 +3885,20 @@ class BridgeConsole:
     def _guided_update_channel(self, ch: str) -> None:
         adapters = self.data.setdefault("adapters", {})
         existing = adapters.get(ch, {}) if isinstance(adapters.get(ch), dict) else {}
-        net_data = self.data.setdefault("network", {})
+        net_base = self.data.get("network") if isinstance(self.data.get("network"), dict) else {}
+        net_draft = copy.deepcopy(net_base)
         if ch == "qq":
-            status, cfg, _ = _configure_qq_interactive(existing, network_data=net_data)
+            status, cfg, _ = _configure_qq_interactive(existing, network_data=net_draft)
         elif ch == "onebot":
-            status, cfg, _ = _configure_onebot_interactive(existing, network_data=net_data)
+            status, cfg, _ = _configure_onebot_interactive(existing, network_data=net_draft)
         elif ch == "telegram":
-            status, cfg, _ = _configure_telegram_interactive(existing, network_data=net_data)
+            status, cfg, _ = _configure_telegram_interactive(existing, network_data=net_draft)
         else:
             return
         if status not in ("ready", "unverified") or cfg is None:
             return
+        if net_draft != net_base:
+            self.data["network"] = net_draft
         target = adapters.setdefault(ch, {})
         target.update(cfg)
         target["enabled"] = True

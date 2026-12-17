@@ -1141,6 +1141,35 @@ class TestManageConsoleAndWizardV2(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("HTTP API 不可达", msg)
 
+    def test_cancelled_guided_channel_update_does_not_mutate_network_and_wechat_subeditor_gets_network(self):
+        import copy
+        import manage
+
+        console = manage.BridgeConsole("dummy.json", auto_save=False)
+        console.data = {"network": {"proxy_url": "http://127.0.0.1:7890"}, "adapters": {}}
+
+        def mutate_then_cancel(existing, *, network_data=None):
+            network_data["proxy_url"] = "http://127.0.0.1:9999"
+            return "cancel", None, ""
+
+        with mock.patch("manage._configure_qq_interactive", side_effect=mutate_then_cancel):
+            console._guided_update_channel("qq")
+        self.assertEqual(console.data["network"]["proxy_url"], "http://127.0.0.1:7890")
+
+        # WeChat sub-editor [5] receives network config
+        captured_editor_data = []
+
+        class SpyEditor(manage.FullConfigEditor):
+            def _edit_wechat_category(self):
+                captured_editor_data.append(copy.deepcopy(self.data))
+
+        with mock.patch("manage._prompt_input", side_effect=["5", "0"]), \
+             mock.patch("manage._wechat_local_status_text", return_value="本地未登录"), \
+             mock.patch("manage.FullConfigEditor", SpyEditor), \
+             mock.patch("builtins.print"):
+            manage._configure_wechat_guided({"proxy": "http"}, network_data={"proxy_url": "http://127.0.0.1:7890"})
+        self.assertEqual(captured_editor_data[0]["network"]["proxy_url"], "http://127.0.0.1:7890")
+
 
 if __name__ == "__main__":
     unittest.main()
