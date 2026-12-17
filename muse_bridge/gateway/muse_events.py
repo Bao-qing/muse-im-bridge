@@ -105,6 +105,14 @@ class MuseEventPump(OutboundDispatcher):
         super().reset_login_alert()
         self.gateway.reset_login_notice()
 
+    def _needs_session_gate(self, session_id: str) -> bool:
+        if session_id not in self._gated:
+            return True
+        return any(
+            ctx.owns_session(session_id) and session_id not in ctx.outbound_pusher._gated
+            for ctx in self.gateway.contexts_snapshot()
+        )
+
     def _is_event_already_handled(self, session_id, mid):
         owners = [ctx for ctx in self.gateway.contexts_snapshot() if ctx.owns_session(session_id)]
         return not owners or all(ctx.outbound_pusher._is_event_already_handled(session_id, mid) for ctx in owners)

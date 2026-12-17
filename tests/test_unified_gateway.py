@@ -801,6 +801,21 @@ class UnifiedGatewayCase(unittest.IsolatedAsyncioTestCase):
             t.join(timeout=5)
         self.assertEqual(errors, [])
 
+    async def test_late_mounted_context_triggers_session_gate_on_shared_session(self):
+        driver1, ctx1 = self.driver("qq", "acc1")
+        ctx1.session_mapper.bind("private", "u", "sid-shared")
+        pump = MuseEventPump(self.gateway)
+        pump._gated.add("sid-shared")
+        ctx1.outbound_pusher._gated.add("sid-shared")
+        self.assertFalse(pump._needs_session_gate("sid-shared"))
+
+        driver2, ctx2 = self.driver("onebot", "acc2")
+        ctx2.session_mapper.bind("private", "u", "sid-shared")
+        self.assertTrue(pump._needs_session_gate("sid-shared"))
+
+        ctx2.outbound_pusher._gated.add("sid-shared")
+        self.assertFalse(pump._needs_session_gate("sid-shared"))
+
     def test_platform_modules_do_not_import_business_services(self):
         root = Path(__file__).resolve().parents[1] / "muse_bridge" / "adapters"
         for py_file in root.rglob("*.py"):

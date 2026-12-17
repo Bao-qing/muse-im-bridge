@@ -410,6 +410,9 @@ class OutboundDispatcher:
                     break
         return hist
 
+    def _needs_session_gate(self, session_id: str) -> bool:
+        return session_id not in self._gated
+
     def _is_event_already_handled(self, session_id: str, mid: str) -> bool:
         return bool(mid and (mid in self._seen_ids or self.deduplicator.is_delivered(mid)))
 
@@ -730,7 +733,7 @@ class OutboundDispatcher:
                                 self._pending_subscribe.discard(sid)
                         need_setup = [
                             sid for sid in watched
-                            if (sid not in self._gated)
+                            if self._needs_session_gate(sid)
                             or (sid in self._pending_subscribe)
                             or (sid not in subscribed_sids and sid not in self._uncreated_sessions)
                         ]
