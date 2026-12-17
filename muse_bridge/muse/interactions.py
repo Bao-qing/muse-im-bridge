@@ -894,67 +894,84 @@ class MuseInteractions:
 
     async def submit_approval(self, item, choice, *, expected_fingerprint=None, automatic=False):
         lock = self._decision_locks.setdefault(item.remote_id, asyncio.Lock())
-        async with lock:
-            if item.terminal:
-                return f"此审批已结束（{self._state_label(item.state)}），无需重复操作。"
-            if automatic and item.context.get("decision_uncertain"):
-                return "上次的选择结果未能确认，请回复选项数字重试。"
-            shown = expected_fingerprint or item.context.get("fingerprint")
-            old_options = item.context.get("options", [])
-            if str(choice).isdigit():
-                index = int(choice) - 1
-                option = old_options[index] if 0 <= index < len(old_options) else None
-            else:
-                matches = [o for o in old_options if o["decision"] == choice and not o.get("scope")]
-                option = matches[0] if len(matches) == 1 else None
-            if option is None:
-                return "请选择卡片上有的选项。\n" + self.format_approval(item)
-            # The snapshot carries scoped option objects; detail may only carry
-            # strings. Reconcile both before interpreting the displayed choice.
-            await asyncio.to_thread(self.fetch_approvals)
-            fresh = item.context["approval"]
-            if item.terminal:
-                return f"此审批已在其他设备上处理完（{self._state_label(item.state)}），本次选择未提交。"
-            if fresh.get("status") != "pending":
-                raise ValueError("Approval state unconfirmed")
-            if not automatic and item.context["fingerprint"] != shown:
-                return "审批内容已变化，请按新卡重新选择。\n" + self.format_approval(item)
-            if option not in item.context["options"]:
-                return "审批内容已变化，请按新卡重新选择。\n" + self.format_approval(item)
-            body = {"decision": option["decision"], "notification_channel": "ui"}
-            revision = message_revision(fresh)
-            if revision is not None:
-                body["expected_message_revision"] = revision
-            if option["decision"] in {"allow_always", "deny_always"} and option.get("scope"):
-                body["always_scope"] = option["scope"]
-                if option["decision"] == "allow_always":
-                    body["allow_always_scope"] = option["scope"]
-            item.state = "submitting"
-            try:
-                result = await asyncio.to_thread(self.request, "POST", f"/approvals/{quote(item.remote_id, safe='')}/decide", body)
-                self.upsert_approval(fresh, result.get("approval", result))
-                if not item.terminal:
-                    raise ValueError("Approval completion not confirmed")
-            except Exception as exc:
-                logger.warning("Approval decision unconfirmed. interaction_id=%s error=%s", item.id, safe_error(exc))
-                # Reconcile once, preserving the snapshot's display and native
-                # options when the detail endpoint returns a lossy legacy row.
-                # A later explicit user choice may resubmit; the server owns
-                # duplicate decisions. Never replay automatically in this call.
+        try:
+            async with lock:
+                with self._state_lock:
+                    if item.terminal:
+                        return f"此审批已结束（{self._state_label(item.state)}），无需重复操作。"
+                    if automatic and item.context.get("decision_uncertain"):
+                        return "上次的选择结果未能确认，请回复选项数字重试。"
+                    shown = expected_fingerprint or item.context.get("fingerprint")
+                    old_options = list(item.context.get("options", []))
+                if str(choice).isdigit():
+                    index = int(choice) - 1
+                    option = old_options[index] if 0 <= index < len(old_options) else None
+                else:
+                    matches = [o for o in old_options if o["decision"] == choice and not o.get("scope")]
+                    option = matches[0] if len(matches) == 1 else None
+                if option is None:
+                    return "请选择卡片上有的选项。\n" + self.format_approval(item)
+                # The snapshot carries scoped option objects; detail may only carry
+                # strings. Reconcile both before interpreting the displayed choice.
+                await asyncio.to_thread(self.fetch_approvals)
+                with self._state_lock:
+                    fresh = copy.deepcopy(item.context["approval"])
+                    if item.terminal:
+                        return f"此审批已在其他设备上处理完（{self._state_label(item.state)}），本次选择未提交。"
+                    if fresh.get("status") != "pending":
+                        raise ValueError("Approval state unconfirmed")
+                    if not automatic and item.context["fingerprint"] != shown:
+                        return "审批内容已变化，请按新卡重新选择。\n" + self.format_approval(item)
+                    if option not in item.context["options"]:
+                        return "审批内容已变化，请按新卡重新选择。\n" + self.format_approval(item)
+                    body = {"decision": option["decision"], "notification_channel": "ui"}
+                    revision = message_revision(fresh)
+                    if revision is not None:
+                        body["expected_message_revision"] = revision
+                    if option["decision"] in {"allow_always", "deny_always"} and option.get("scope"):
+                        body["always_scope"] = option["scope"]
+                        if option["decision"] == "allow_always":
+                            body["allow_always_scope"] = option["scope"]
+                    item.state = "submitting"
                 try:
-                    result = await asyncio.to_thread(self.request, "GET", f"/approvals/{quote(item.remote_id, safe='')}")
-                    self.upsert_approval(fresh, result.get("approval", result))
-                except Exception as reconcile_exc:
-                    logger.warning("Approval decision reconciliation unavailable. interaction_id=%s error=%s",
-                                   item.id, safe_error(reconcile_exc))
-                if not item.terminal:
-                    item.state = "unknown"
-                    item.context["decision_uncertain"] = True
-                    return "审批结果未能确认，可再次回复选项数字重试。"
-            item.context.pop("decision_uncertain", None)
-            trace_event("muse.interactions", "approval.resolved", session_id=item.session_id,
-                        interaction_id=item.id, state=item.state)
-            return f"{self._approval_title(item)}{option['label']}：状态：{self._state_label(item.state)}，服务端：{item.state}。"
+                    result = await asyncio.to_thread(self.request, "POST", f"/approvals/{quote(item.remote_id, safe='')}/decide", body)
+                    with self._state_lock:
+                        self.upsert_approval(fresh, result.get("approval", result))
+                        confirmed = item.terminal
+                    if not confirmed:
+                        raise ValueError("Approval completion not confirmed")
+                except Exception as exc:
+                    logger.warning("Approval decision unconfirmed. interaction_id=%s error=%s", item.id, safe_error(exc))
+                    # Reconcile once, preserving the snapshot's display and native
+                    # options when the detail endpoint returns a lossy legacy row.
+                    # A later explicit user choice may resubmit; the server owns
+                    # duplicate decisions. Never replay automatically in this call.
+                    reconciled_row = None
+                    try:
+                        result = await asyncio.to_thread(self.request, "GET", f"/approvals/{quote(item.remote_id, safe='')}")
+                        reconciled_row = result.get("approval", result)
+                    except Exception as reconcile_exc:
+                        logger.warning("Approval decision reconciliation unavailable. interaction_id=%s error=%s",
+                                       item.id, safe_error(reconcile_exc))
+                    with self._state_lock:
+                        if reconciled_row is not None:
+                            self.upsert_approval(fresh, reconciled_row)
+                        if not item.terminal:
+                            item.state = "unknown"
+                            item.context["decision_uncertain"] = True
+                            return "审批结果未能确认，可再次回复选项数字重试。"
+                with self._state_lock:
+                    item.context.pop("decision_uncertain", None)
+                    final_state = item.state
+                    title = self._approval_title(item)
+                trace_event("muse.interactions", "approval.resolved", session_id=item.session_id,
+                            interaction_id=item.id, state=final_state)
+                return f"{title}{option['label']}：状态：{self._state_label(final_state)}，服务端：{final_state}。"
+        finally:
+            with self._state_lock:
+                is_done = item.terminal
+            if is_done and self._decision_locks.get(item.remote_id) is lock and not lock.locked():
+                self._decision_locks.pop(item.remote_id, None)
 
     def reconciliation_due(self):
         return (self._last_fetch is None or self._needs_reconcile.is_set()

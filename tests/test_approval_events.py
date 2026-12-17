@@ -386,6 +386,36 @@ class AsyncTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(item.terminal)
         self.assertEqual(item.state, "timed_out")
 
+    async def test_submit_approval_preserves_concurrent_terminal_update_and_cleans_lock(self):
+        self.p.manager.managed_sessions.add("s1")
+        initial = row("apr-race", "s1", decision_options=[
+            {"kind": "allow_once", "label": {"kind": "allow_once"}, "label_text": "允许一次"},
+            {"kind": "deny", "label": {"kind": "deny"}, "label_text": "拒绝"},
+        ])
+        item = self.p.upsert_approval(initial)
+        get_count = [0]
+
+        def fake_request(method, path, body=None):
+            if path == "/approvals":
+                return {"pending": [initial], "recent": []}
+            if path == "/approvals/apr-race" and method == "GET":
+                get_count[0] += 1
+                if get_count[0] == 1:
+                    return {"approval": initial}
+                # Simulate background stream resolving the approval concurrently while post-decide GET fails
+                self.assertTrue(self.accept(recent=[row("apr-race", "s1", status="approved")], seq=2))
+                raise RuntimeError("transient network drop")
+            if path == "/approvals/apr-race/decide" and method == "POST":
+                raise RuntimeError("timeout after send")
+            raise AssertionError(f"unexpected {method} {path}")
+
+        self.p.request = fake_request
+        reply = await self.p.submit_approval(item, "1")
+        self.assertIn("已允许", reply)
+        self.assertTrue(item.terminal)
+        self.assertEqual(item.state, "approved")
+        self.assertNotIn("apr-race", self.p._decision_locks)
+
 
 class SubscriptionEndTests(unittest.TestCase):
     def test_final_chunk_event_is_delivered_once_then_connection_lost(self):
