@@ -121,6 +121,20 @@ class TestMessageAndSplitter(unittest.TestCase):
             self.assertTrue(p.startswith("```python"))
             self.assertTrue(p.rstrip().endswith("```"))
 
+    def test_split_markdown_fence_opening_at_chunk_boundary_stays_balanced(self):
+        text = "hello world 12345\n```python\nx = 1\n```"
+        parts = split_markdown(text, limit=20)
+        self.assertEqual(parts, ["hello world 12345", "```python\nx = 1\n```"])
+
+    def test_split_markdown_long_line_inside_fence_respects_limit(self):
+        text = "```python\n" + ("a" * 80) + "\n```"
+        parts = split_markdown(text, limit=30)
+        self.assertGreater(len(parts), 1)
+        for p in parts:
+            self.assertLessEqual(len(p), 30)
+            self.assertTrue(p.startswith("```python\n"))
+            self.assertTrue(p.endswith("\n```"))
+
     def test_chunk_text_truncation(self):
         long_text = "\n\n".join(f"Paragraph {i} " + "A" * 200 for i in range(20))
         chunks = chunk_text(long_text, chunk_chars=300, max_chunks=3)
