@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 from muse_bridge.adapters.base import BaseAdapter
 from muse_bridge.config.models import AccessRequestsConfig, MuseConfig, QQConfig
 from muse_bridge.core.delivery import DeliveryEnvelope, DeliveryReceipt, DeliveryResult, DeliveryStatus, reaction_as_delivery
-from muse_bridge.core.message import Attachment, InboundMessage, MessageSource
+from muse_bridge.core.message import Attachment, InboundMessage, InboundReaction, MessageSource
 from muse_bridge.gateway.muse_events import MuseEventPump
 from muse_bridge.gateway.runtime import UnifiedGateway
 from muse_bridge.muse.service import MuseService
@@ -720,6 +720,127 @@ class UnifiedGatewayCase(unittest.IsolatedAsyncioTestCase):
         await started.wait()
         await asyncio.wait_for(self.gateway.stop(), 3)
         self.assertTrue(self.gateway._stop_done.is_set())
+
+    async def test_inbound_reaction_ensure_baseline_does_not_deadlock(self):
+        from muse_bridge.gateway.outbound import OutboundDispatcher
+
+        driver, ctx = self.driver()
+        ctx.outbound_pusher.ensure_baseline = OutboundDispatcher.ensure_baseline.__get__(
+            ctx.outbound_pusher, OutboundDispatcher
+        )
+        ctx.session_mapper.bind("private", "u", "session-1")
+        ctx.outbound_pusher.reference_store.remember(
+            "session-1", "private", "u", "muse-1", [("id", "m-1")], "hello"
+        )
+        fake_client = MagicMock()
+        fake_client.__enter__.return_value = fake_client
+        fake_client.__exit__.return_value = False
+        fake_client.get_history.return_value = [
+            {
+                "role": "assistant",
+                "event_name": "message.assistant",
+                "message_id": "muse-1",
+                "seq": 1,
+                "reaction_emoji": None,
+            }
+        ]
+        self.service.create_client = MagicMock(return_value=fake_client)
+        self.service.toggle_reaction = MagicMock(return_value=["👍"])
+
+        event = InboundReaction(
+            event_id="ev-1",
+            source=MessageSource("qq", "private", "u", "u"),
+            message_ref=("id", "m-1"),
+            old_reactions=(),
+            new_reactions=("👍",),
+        )
+        result = await asyncio.wait_for(self.gateway.accept_reaction(driver, event), 3)
+        self.assertEqual(result, "handled")
+        self.service.toggle_reaction.assert_called_once_with("muse-1", "👍")
+
+    async def test_muse_event_pump_threadsafe_contexts_snapshot(self):
+        import threading
+
+        driver1, ctx1 = self.driver("qq", "acc1")
+        ctx1.session_mapper.bind("private", "u", "sid-shared")
+        pump = MuseEventPump(self.gateway)
+        errors = []
+        stop = threading.Event()
+
+        def reader():
+            try:
+                for _ in range(500):
+                    if stop.is_set():
+                        break
+                    pump.session_mapper.session_ids()
+                    pump.session_mapper.owners("sid-shared")
+                    pump._is_event_already_handled("sid-shared", "m-1")
+                    pump._media_upload_cap("sid-shared", "image")
+            except Exception as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=reader)
+        t.start()
+        try:
+            for i in range(15):
+                d = Driver(
+                    QQConfig(
+                        app_id=f"extra-{i}", app_secret="s",
+                        routes_file=str(self.root / f"r{i}.json"),
+                        session_map_file=str(self.root / f"s{i}.json"),
+                        push_state_file=str(self.root / f"p{i}.json"),
+                        delivered_file=str(self.root / f"d{i}.jsonl"),
+                        access_requests=AccessRequestsConfig(state_file=str(self.root / f"a{i}.json")),
+                    ),
+                    f"p{i}",
+                    f"extra-{i}",
+                )
+                self.gateway.mount(d, name=f"p{i}")
+        finally:
+            stop.set()
+            t.join(timeout=5)
+        self.assertEqual(errors, [])
+
+    async def test_late_mounted_context_triggers_session_gate_on_shared_session(self):
+        driver1, ctx1 = self.driver("qq", "acc1")
+        ctx1.session_mapper.bind("private", "u", "sid-shared")
+        pump = MuseEventPump(self.gateway)
+        pump._gated.add("sid-shared")
+        ctx1.outbound_pusher._gated.add("sid-shared")
+        self.assertFalse(pump._needs_session_gate("sid-shared"))
+
+        driver2, ctx2 = self.driver("onebot", "acc2")
+        ctx2.session_mapper.bind("private", "u", "sid-shared")
+        self.assertTrue(pump._needs_session_gate("sid-shared"))
+
+        ctx2.outbound_pusher._gated.add("sid-shared")
+        self.assertFalse(pump._needs_session_gate("sid-shared"))
+
+    async def test_first_message_holds_new_session_lock_until_route_registered(self):
+        import threading
+
+        driver, ctx = self.driver("qq", "acc1")
+        post_started = threading.Event()
+        release_post = threading.Event()
+        seen_locked = []
+
+        def slow_post(sid, *args, **kwargs):
+            seen_locked.append(self.gateway.session_lock(sid).locked())
+            post_started.set()
+            release_post.wait(timeout=5.0)
+            return "user-mid-1"
+
+        self.service.post_message = MagicMock(side_effect=slow_post)
+        task = asyncio.create_task(driver.emit(self.message(mid="in-1", text="hi first")))
+        await asyncio.to_thread(post_started.wait, 5.0)
+        new_sid = ctx.session_mapper.current("private", "u")
+        self.assertTrue(new_sid)
+        self.assertTrue(self.gateway.session_lock(new_sid).locked())
+        self.assertEqual(seen_locked, [True])
+        release_post.set()
+        result = await asyncio.wait_for(task, 5)
+        self.assertEqual(result, "handled")
+        self.assertFalse(self.gateway.session_lock(new_sid).locked())
 
     def test_platform_modules_do_not_import_business_services(self):
         root = Path(__file__).resolve().parents[1] / "muse_bridge" / "adapters"

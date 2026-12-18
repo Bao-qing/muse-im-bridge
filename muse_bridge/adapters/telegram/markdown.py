@@ -531,7 +531,10 @@ def parse_markdown(text: str) -> tuple[str, list[dict]]:
             if not in_blockquote:
                 quote_match = _QUOTE_RE.match(line)
                 if quote_match:
-                    quote_lines = [quote_match.group(1)]
+                    first = quote_match.group(1)
+                    while first.startswith(">"):
+                        first = first[1:].lstrip(" ")
+                    quote_lines = [first]
                     idx += 1
                     while idx < total:
                         nxt = _QUOTE_RE.match(block_lines[idx])
@@ -668,9 +671,16 @@ def chunk_formatted(text: str, entities: list[dict], limit: int, max_chunks: int
     chunks: list[tuple[str, list[dict]]] = []
     pos = 0
     n = len(text)
+    truncated_notice = "\n\n[内容已截断]"[:limit]
     while pos < n:
         if n - pos <= limit:
             chunks.append((text[pos:n], _slice_entities(entities, u16[pos], u16[n])))
+            break
+        if len(chunks) == max_chunks - 1:
+            keep = max(0, limit - len(truncated_notice))
+            end = pos + keep
+            seg_entities = _slice_entities(entities, u16[pos], u16[end])
+            chunks.append((text[pos:end] + truncated_notice, seg_entities))
             break
         nl = text.rfind("\n", pos, pos + limit + 1)
         if nl > pos and nl - pos >= limit // 4:

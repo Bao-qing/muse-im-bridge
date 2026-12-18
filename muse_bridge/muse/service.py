@@ -12,7 +12,15 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from .client import MuseClient, TurnResult
-from .client.errors import HandshakeError, TurnCancelled, LoginRequired, is_runtime_auth_error
+from .client.errors import (
+    ConnectionLost,
+    HandshakeError,
+    LoginRequired,
+    PushFailed,
+    SubscribeError,
+    TurnCancelled,
+    is_runtime_auth_error,
+)
 
 from ..config.models import MuseConfig
 from ..core.interactions import InteractionManager
@@ -106,7 +114,18 @@ class MuseService:
                     self.token_manager.invalidate_mint(client.token, client.notary_token)
                 raise
 
+        orig_subscribe = client.subscribe
+
+        def subscribe_with_auth_check(*args, **kwargs):
+            try:
+                return orig_subscribe(*args, **kwargs)
+            except Exception as exc:
+                if is_runtime_auth_error(exc):
+                    self.token_manager.invalidate_mint(client.token, client.notary_token)
+                raise
+
         client.request = request_without_replay
+        client.subscribe = subscribe_with_auth_check
         client.connect = connect_with_retry
         client.credentials_current = lambda: self.token_manager.credentials_current(client.token, client.notary_token, client.vm_id)
         return client
@@ -119,9 +138,8 @@ class MuseService:
             return fetch_feed(client, limit)
 
     def prepare_feed_images(self, post, max_bytes=10 * 1024 * 1024):
-        from .feed import resolve_feed_images, _MEDIA_PATH
-        from urllib.parse import urlsplit
-        if not any(_MEDIA_PATH.fullmatch(urlsplit(source).path) for source in post.images):
+        from .feed import is_private_feed_media, resolve_feed_images
+        if not any(is_private_feed_media(source) for source in post.images):
             return list(post.images)
         with self.create_client() as client:
             client.connect()
@@ -249,8 +267,15 @@ class MuseService:
                     client, atts, text, threshold_bytes
                 )
 
-                # Send message
+                # Subscribe BEFORE sending so fast replies are not missed.
+                # Ignore pre-send subscribe failure (e.g. brand-new lazy session 404).
                 self.check_approval_gate(session_id)
+                sub = None
+                try:
+                    sub = client.subscribe(session_id, timeout=20)
+                except (SubscribeError, ConnectionLost):
+                    sub = None
+
                 sent_mid = client.send_message(
                     session_id=session_id,
                     text=processed_text,
@@ -260,6 +285,8 @@ class MuseService:
                     **({"in_reply_to": in_reply_to} if in_reply_to else {}),
                     **({"reply_to_target": reply_to_target} if reply_to_target else {}),
                 )
+                if sub is not None and hasattr(sub, "reset"):
+                    sub.reset()
                 logger.debug("Message posted to Muse session_id=%s sent_mid=%s", session_id, sent_mid)
                 trace_event("muse.service", "message.posted", session_id=session_id, sent_mid=sent_mid,
                             attachment_count=len(atts))
@@ -276,10 +303,19 @@ class MuseService:
                 # Wait for turn completion on the subscribe stream; a history
                 # poll takes over when the stream fails.
                 try:
-                    sub = client.subscribe(session_id, timeout=20)
-                    turn = client.wait_push(sub, session_id, processed_text, sent_mid, timeout=120)
-                except Exception:
-                    turn = client.wait_turn(session_id, processed_text, sent_mid=sent_mid, timeout=180, should_cancel=should_cancel)
+                    if sub is None:
+                        sub = client.subscribe(session_id, timeout=20)
+                    turn = client.wait_push(
+                        sub, session_id, processed_text, sent_mid, timeout=120,
+                        should_cancel=should_cancel,
+                    )
+                except TurnCancelled:
+                    raise
+                except (PushFailed, SubscribeError, ConnectionLost):
+                    turn = client.wait_turn(
+                        session_id, processed_text, sent_mid=sent_mid, timeout=180,
+                        should_cancel=should_cancel,
+                    )
 
                 client.mark_seen(session_id)
                 return turn
@@ -299,11 +335,12 @@ class MuseService:
                 client.connect()
                 for p in paths:
                     try:
-                        data = client.read_file(p)
-                        if data and len(data) <= cap:
-                            out[p] = data
+                        if hasattr(client, "read_file_bounded"):
+                            data, _, exceeded = client.read_file_bounded(p, cap)
+                            out[p] = None if exceeded or not data else data
                         else:
-                            out[p] = None
+                            data = client.read_file(p)
+                            out[p] = data if data and len(data) <= cap else None
                     except Exception:
                         out[p] = None
         except Exception:

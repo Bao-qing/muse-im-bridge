@@ -18,6 +18,7 @@ from typing import Dict, Optional
 
 import httpx
 
+from ..core.state_file import atomic_json_write
 from ..network import DIRECT_ROUTE, NetworkRoute
 from ..observability import http_request
 from .routing import auth_url, cookie_domain, http_base, muse_http_client
@@ -53,6 +54,19 @@ class MuseProtocolLogin:
         self.client = muse_http_client(self.route, timeout=25.0, follow_redirects=True)
         self.waterfall_id = str(uuid.uuid4())
         self.csrf_token: Optional[str] = None
+
+    def close(self) -> None:
+        try:
+            self.client.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "MuseProtocolLogin":
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.close()
+        return False
 
     def initialize_session(self) -> None:
         """Step 1: Perform SSO redirect cycle to acquire datr and csrf cookies."""
@@ -90,7 +104,7 @@ class MuseProtocolLogin:
         # Call /restart
         r1 = http_request(self.client, "post",f"{self.base_url}/api/auth/native/restart", headers=self._api_headers(), json={})
         if r1.status_code != 201:
-            raise RuntimeError(f"初始化认证失败 ({r1.status_code}): {r1.text}")
+            raise RuntimeError(f"初始化认证失败 (HTTP {r1.status_code})")
 
         self.csrf_token = r1.json().get("csrf_token")
         if not self.csrf_token:
@@ -107,7 +121,7 @@ class MuseProtocolLogin:
             json={"contact_point": email.strip(), "region": region},
         )
         if r2.status_code != 201:
-            raise RuntimeError(f"验证码发送失败 ({r2.status_code}): {r2.text}")
+            raise RuntimeError(f"验证码发送失败 (HTTP {r2.status_code})")
 
         return r2.json()
 
@@ -119,7 +133,7 @@ class MuseProtocolLogin:
             json={"otp_code": otp_code.strip(), "remember_device": True},
         )
         if r.status_code != 200:
-            raise RuntimeError(f"验证码校验失败 ({r.status_code}): {r.text}")
+            raise RuntimeError(f"验证码校验失败 (HTTP {r.status_code})")
 
         data = r.json()
 
@@ -138,8 +152,8 @@ class MuseProtocolLogin:
             )
             if r_comp.status_code == 200:
                 data = r_comp.json()
-            elif self.route.use_worker_http:
-                raise RuntimeError(f"Worker 注册确认失败 ({r_comp.status_code}): {r_comp.text}")
+            else:
+                raise RuntimeError(f"注册确认失败 (HTTP {r_comp.status_code})")
 
         return data
 
@@ -182,24 +196,22 @@ def run_protocol_login(
         raise ValueError("邮箱地址不能为空")
 
     print(f"[MuseLogin] 正在请求发送验证码至 {email}...")
-    auth = MuseProtocolLogin(route=route)
-    auth.send_otp(email)
-    print(f"[MuseLogin] 验证码已成功发送至 {email}，请查收邮件！")
+    with MuseProtocolLogin(route=route) as auth:
+        auth.send_otp(email)
+        print(f"[MuseLogin] 验证码已成功发送至 {email}，请查收邮件！")
 
-    otp_code = input("请输入收到的 6 位数验证码: ").strip()
-    if not otp_code or len(otp_code) != 6:
-        raise ValueError(f"验证码格式不正确：{otp_code}")
+        otp_code = input("请输入收到的 6 位数验证码: ").strip()
+        if not otp_code or len(otp_code) != 6 or not otp_code.isdigit():
+            raise ValueError("验证码格式不正确，应为 6 位数字。")
 
-    print("[MuseLogin] 正在提交验证码并获取会话 Cookies...")
-    auth.confirm_otp(otp_code)
+        print("[MuseLogin] 正在提交验证码并获取会话 Cookies...")
+        auth.confirm_otp(otp_code)
 
-    cookies_data = auth.extract_cookies()
+        cookies_data = auth.extract_cookies()
     if "hatch_sess" not in cookies_data.get("cookie", ""):
         print("[MuseLogin] 提示: 返回结果未包含 hatch_sess（账号可能处于等候名单或需进一步核验）。")
 
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(cookies_data, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    atomic_json_write(output_path, cookies_data)
 
     print(f"[MuseLogin] 登录成功！Cookies 已保存至: {output_path}")
     return cookies_data

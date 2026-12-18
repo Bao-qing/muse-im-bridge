@@ -35,7 +35,14 @@ def validate_proxy_url(url: Any, section: str = "network.proxy_url") -> str:
         return ""
     try:
         parsed = urlsplit(value)
-        valid = parsed.scheme in {"http", "https"} and bool(parsed.hostname) and parsed.port != 0
+        valid = (
+            parsed.scheme in {"http", "https"}
+            and bool(parsed.hostname)
+            and parsed.port != 0
+            and parsed.path in ("", "/")
+            and not parsed.query
+            and not parsed.fragment
+        )
     except (TypeError, ValueError, AttributeError):
         valid = False
     if not valid:

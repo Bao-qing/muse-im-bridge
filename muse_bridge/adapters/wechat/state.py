@@ -115,7 +115,7 @@ class WeChatState:
                 valid = valid and isinstance(data[key], dict) and len(data[key]) <= limit
             valid = valid and all(_id(k) and _text(v) for k, v in data["latest"].items())
             valid = valid and all(isinstance(k, str) and _text(v) for k, v in data["snapshots"].items())
-            valid = valid and all(isinstance(k, str) and v in {"accepted", "handled", "unknown", "ignored"}
+            valid = valid and all(isinstance(k, str) and v in {"accepted", "retryable", "handled", "unknown", "ignored"}
                                   for k, v in data["messages"].items())
             valid = valid and all(isinstance(k, str) and v in {"sending", "confirmed", "unknown"}
                                   for k, v in data["parts"].items())
@@ -221,7 +221,7 @@ class WeChatState:
                                                      for k, v in d["messages"].items()}))
 
     def retry_message(self, user, msg_id):
-        self._commit(lambda d: d["messages"].update({_key(user, msg_id): "accepted"}))
+        self._commit(lambda d: d["messages"].update({_key(user, msg_id): "retryable"}))
 
     def context(self, user, msg_id=None):
         if msg_id is not None:

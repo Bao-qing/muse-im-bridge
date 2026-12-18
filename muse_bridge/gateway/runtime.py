@@ -6,16 +6,18 @@ import dataclasses
 import hashlib
 import json
 import os
+import threading
 from pathlib import Path
 
 from ..config.models import ChatConfig, GatewayConfig
+from ..core.commands import CommandHandler
 from ..core.identity import ChannelKey
 from ..core.state_file import atomic_json_write
 from ..muse.interactions import LOGIN_RELOGIN_NOTICE
 from ..observability import get_logger, safe_error
 from .chat import ChannelContext
 from .feed import GatewayFeedCoordinator
-from .inbound import InboundPipeline
+from .inbound import InboundPipeline, _HELD_SESSION_LOCK
 from .muse_events import MuseEventPump
 
 logger = get_logger(__name__)
@@ -27,6 +29,7 @@ class UnifiedGateway:
         self.config = config or GatewayConfig()
         self.adapters = {}
         self.contexts = {}
+        self._contexts_lock = threading.RLock()
         self.pipeline = InboundPipeline()
         self.feed = GatewayFeedCoordinator(self)
         self.events = None
@@ -56,12 +59,21 @@ class UnifiedGateway:
         return adapter
 
     @staticmethod
-    def _state_paths(config):
+    def _chat_state_paths(config):
         paths = [getattr(config, name, None) for name in
                  ("routes_file", "session_map_file", "delivered_file", "push_state_file")]
         access = getattr(config, "access_requests", None)
         paths.append(getattr(access, "state_file", None))
         return {os.path.normcase(str(Path(path).resolve())) for path in paths if path}
+
+    @classmethod
+    def _state_paths(cls, config):
+        paths = cls._chat_state_paths(config)
+        qzone = getattr(config, "qzone_feed", None)
+        qzone_state = getattr(qzone, "state_file", None)
+        if qzone_state:
+            paths.add(os.path.normcase(str(Path(qzone_state).resolve())))
+        return paths
 
     def _account_config(self, adapter):
         """Claim a legacy shard once; switching accounts never overwrites it."""
@@ -72,7 +84,7 @@ class UnifiedGateway:
         identity = [adapter.name, adapter.account_identity()]
         if not path.exists():
             claim = identity
-            if adapter.name == "onebot" and any(Path(value).is_file() for value in self._state_paths(config)):
+            if adapter.name == "onebot" and any(Path(value).is_file() for value in self._chat_state_paths(config)):
                 # A URL does not identify the logged-in account. Legacy OneBot
                 # reference metadata can prove ownership; otherwise preserve the
                 # old files and start a new account shard, never silently adopt.
@@ -102,7 +114,14 @@ class UnifiedGateway:
         access = getattr(config, "access_requests", None)
         if access is not None:
             changes["access_requests"] = dataclasses.replace(access, state_file=str(access.state_file) + "." + suffix)
+        qzone = getattr(config, "qzone_feed", None)
+        if qzone is not None and getattr(qzone, "state_file", None):
+            changes["qzone_feed"] = dataclasses.replace(qzone, state_file=str(qzone.state_file) + "." + suffix)
         return dataclasses.replace(config, **changes)
+
+    def contexts_snapshot(self):
+        with self._contexts_lock:
+            return tuple(self.contexts.values())
 
     def identity_changed(self, adapter):
         if adapter not in self.adapters.values():
@@ -110,12 +129,13 @@ class UnifiedGateway:
         identity = adapter.account_identity()
         if not identity:
             return
-        current = self.contexts.get(adapter)
-        if current and current.account_identity() == identity:
-            return
-        if any(ctx.name == adapter.name and ctx.account_identity() == identity
-               for other, ctx in self.contexts.items() if other is not adapter):
-            raise ValueError("A platform account may only be mounted once")
+        with self._contexts_lock:
+            current = self.contexts.get(adapter)
+            if current and current.account_identity() == identity:
+                return
+            if any(ctx.name == adapter.name and ctx.account_identity() == identity
+                   for other, ctx in self.contexts.items() if other is not adapter):
+                raise ValueError("A platform account may only be mounted once")
         config = self._account_config(adapter)
         seed_main = (getattr(config, "seed_main_session", True) and config is adapter.config
                      and (current is None or current.account_identity() == identity))
@@ -123,7 +143,13 @@ class UnifiedGateway:
             self._login_notified.discard(current)
             if config is adapter.config:
                 config = dataclasses.replace(config, session_bindings={})
-        self.contexts[adapter] = ChannelContext(adapter, self, config=config, seed_main=seed_main)
+        new_ctx = ChannelContext(adapter, self, config=config, seed_main=seed_main)
+        with self._contexts_lock:
+            self.contexts[adapter] = new_ctx
+        if current is not None:
+            self.muse_service.interactions.unregister_namespace(current.outbound_pusher)
+            if self.events is not None:
+                self.events.drop_context(current)
         self._contexts_ready.set()
 
     def session_lock(self, sid):
@@ -150,10 +176,17 @@ class UnifiedGateway:
                     and ctx.can_manage(message.source.sender_id) and self.muse_service.config.session_id):
                 sid = self.muse_service.config.session_id
                 ctx.session_mapper.bind(key.kind, key.target, sid)
+                self.muse_service.interactions.managed_sessions.add(sid)
+            parsed_cmd = CommandHandler.parse_command((message.text or "").strip())
+            is_switch_cmd = parsed_cmd is not None and parsed_cmd[0] == "switch"
             try:
-                if sid:
+                if sid and not is_switch_cmd:
                     async with self.session_lock(sid):
-                        result = await self.pipeline.handle_inbound(ctx, message)
+                        token = _HELD_SESSION_LOCK.set(sid)
+                        try:
+                            result = await self.pipeline.handle_inbound(ctx, message)
+                        finally:
+                            _HELD_SESSION_LOCK.reset(token)
                 else:
                     result = await self.pipeline.handle_inbound(ctx, message)
             except asyncio.CancelledError:
@@ -298,20 +331,26 @@ class UnifiedGateway:
 
     async def start(self):
         self._running = True
-        for adapter in self.adapters.values():
-            if adapter.is_enabled:
-                await adapter.prepare()
         try:
+            for adapter in self.adapters.values():
+                if adapter.is_enabled:
+                    await adapter.prepare()
+            if self._stopping or not self._running:
+                return
             try:
                 ready = await asyncio.to_thread(self.muse_service.verify_connection)
             except Exception as exc:
                 ready = False
                 logger.warning("Muse connection pending; preserving cookies. error=%s", safe_error(exc))
+            if self._stopping or not self._running:
+                return
             if ready:
                 try:
                     await self.muse_service.interaction_protocol.reconcile()
                 except Exception as exc:
                     logger.warning("Approval synchronization pending. error=%s", safe_error(exc))
+            if self._stopping or not self._running:
+                return
             tasks = [self._spawn(a.start()) for a in self.adapters.values() if a.is_enabled]
             tasks += [self._spawn(self._run_events()), self._spawn(
                 self.muse_service.interaction_protocol.run(self.notify_interaction, lambda: self._running))]

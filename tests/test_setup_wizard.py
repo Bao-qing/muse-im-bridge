@@ -1069,6 +1069,107 @@ class TestManageConsoleAndWizardV2(unittest.TestCase):
         fake_tg.call.assert_awaited_once()
         fake_tg.close.assert_awaited_once()
 
+    def test_multi_channel_claim_waits_for_all_channels_even_if_first_claims_during_startup(self):
+        import manage
+
+        qq_client = mock.MagicMock()
+        qq_client.get_access_token.return_value = "tok"
+
+        class FastQQGateway:
+            def __init__(self, client, on_event, user_agent=""):
+                self.on_event = on_event
+
+            async def start(self):
+                # Claims immediately before Telegram finishes starting up
+                await self.on_event("C2C_MESSAGE_CREATE", {"id": "qm1", "author": {"user_openid": "QQ_U1"}})
+
+            async def stop(self):
+                pass
+
+        fake_tg = mock.MagicMock()
+        fake_tg.updates = mock.AsyncMock(side_effect=[
+            [],
+            [{"update_id": 200, "message": {"message_id": 7, "from": {"id": 888, "is_bot": False}, "chat": {"id": 888, "type": "private"}}}],
+            [],
+        ])
+        fake_tg.call = mock.AsyncMock(return_value={})
+        fake_tg.close = mock.AsyncMock()
+
+        with mock.patch("muse_bridge.adapters.qq.client.QQClient", return_value=qq_client), \
+             mock.patch("muse_bridge.adapters.qq.gateway.QQGateway", FastQQGateway), \
+             mock.patch("muse_bridge.adapters.telegram.client.TelegramClient", return_value=fake_tg), \
+             mock.patch("builtins.print"):
+            captured = asyncio.run(manage._listen_and_claim_channels(
+                ["qq", "telegram"],
+                {
+                    "qq": {"app_id": "1", "app_secret": "s", "proxy": "none"},
+                    "telegram": {"bot_token": "123456:AAH_valid_token_1234567890", "proxy": "none"},
+                },
+            ))
+        self.assertEqual(captured["qq"][0], "QQ_U1")
+        self.assertEqual(captured["telegram"][0], "888")
+
+    def test_console_normalizes_scalar_admin_id_and_handles_invalid_network_in_probe(self):
+        import manage
+
+        console = manage.BridgeConsole("dummy.json", auto_save=False)
+        console.data = {
+            "adapters": {
+                "qq": {"enabled": True, "app_id": "1", "app_secret": "s", "admin_id": "OPENID_1"},
+            },
+            "network": {"proxy_url": "not-a-valid-url"},
+        }
+        line = console._channel_dashboard_line("qq")
+        self.assertIn("管理员 1 人", line)
+        with mock.patch("builtins.print"):
+            self.assertFalse(console._probe_single_channel("qq"))
+
+        # Claiming with scalar string admin_id must NOT split characters
+        console.data["network"] = {}
+        with mock.patch("manage._listen_and_claim_channels", new=mock.AsyncMock(return_value={"qq": ("OPENID_2", "private", "OPENID_2", "m1")})), \
+             mock.patch("manage._prompt_bool", return_value=True), \
+             mock.patch("builtins.print"):
+            console._daily_claim_for_channel("qq")
+        self.assertEqual(console.data["adapters"]["qq"]["admin_id"], ["OPENID_1", "OPENID_2"])
+
+    def test_probe_onebot_fails_when_http_fails_even_if_ws_ok(self):
+        import manage
+
+        with mock.patch("muse_bridge.adapters.onebot.client.OneBotClient.get_login_info", side_effect=OSError("refused")), \
+             mock.patch("manage._probe_onebot_ws_async", new=mock.AsyncMock(return_value=(True, "WS 握手成功"))):
+            ok, msg, _ = manage._probe_onebot("http://127.0.0.1:3000", "", "ws://127.0.0.1:3001")
+        self.assertFalse(ok)
+        self.assertIn("HTTP API 不可达", msg)
+
+    def test_cancelled_guided_channel_update_does_not_mutate_network_and_wechat_subeditor_gets_network(self):
+        import copy
+        import manage
+
+        console = manage.BridgeConsole("dummy.json", auto_save=False)
+        console.data = {"network": {"proxy_url": "http://127.0.0.1:7890"}, "adapters": {}}
+
+        def mutate_then_cancel(existing, *, network_data=None):
+            network_data["proxy_url"] = "http://127.0.0.1:9999"
+            return "cancel", None, ""
+
+        with mock.patch("manage._configure_qq_interactive", side_effect=mutate_then_cancel):
+            console._guided_update_channel("qq")
+        self.assertEqual(console.data["network"]["proxy_url"], "http://127.0.0.1:7890")
+
+        # WeChat sub-editor [5] receives network config
+        captured_editor_data = []
+
+        class SpyEditor(manage.FullConfigEditor):
+            def _edit_wechat_category(self):
+                captured_editor_data.append(copy.deepcopy(self.data))
+
+        with mock.patch("manage._prompt_input", side_effect=["5", "0"]), \
+             mock.patch("manage._wechat_local_status_text", return_value="本地未登录"), \
+             mock.patch("manage.FullConfigEditor", SpyEditor), \
+             mock.patch("builtins.print"):
+            manage._configure_wechat_guided({"proxy": "http"}, network_data={"proxy_url": "http://127.0.0.1:7890"})
+        self.assertEqual(captured_editor_data[0]["network"]["proxy_url"], "http://127.0.0.1:7890")
+
 
 if __name__ == "__main__":
     unittest.main()

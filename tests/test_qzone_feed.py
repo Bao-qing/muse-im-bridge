@@ -357,7 +357,7 @@ class TestQzoneAndGatewayFeedConfig(unittest.TestCase):
                        *({"state_file": v} for v in (None, "", " \n", 123))):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 QzoneFeedConfig(**kwargs)
-        for bad_targets in ({"telegram": "chat"}, {"qq": "moments"}, ["qq"], "qq"):
+        for bad_targets in ({"discord": "chat"}, {"qq": "moments"}, ["qq"], "qq"):
             with self.subTest(targets=bad_targets), self.assertRaises(ValueError):
                 GatewayFeedConfig(targets=bad_targets)
         for permission in (1, 4, 64):

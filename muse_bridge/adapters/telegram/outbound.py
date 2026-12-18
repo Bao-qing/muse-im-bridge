@@ -112,17 +112,28 @@ class TelegramSender:
         message_id = (_reply_id(ref[1], envelope.target_id)
                       if isinstance(ref, tuple) and len(ref) == 2 and ref[0] == "id" else None)
         reactions = envelope.reactions
+        has_delta = bool(envelope.added or envelope.removed)
         if (not envelope.delivery_id or not self._valid_target(envelope.target_type, envelope.target_id)
-                or not message_id or not isinstance(reactions, tuple) or len(reactions) > 1
+                or not message_id or not isinstance(reactions, tuple)
+                or (len(reactions) > 1 and not has_delta)
                 or any(not isinstance(emoji, str) or not emoji.strip() for emoji in reactions)):
             return DeliveryResult(DeliveryStatus.REJECTED, reason="Invalid Telegram reaction target or state")
         if envelope.is_removal:
-            # Only clear natively if a natively-supported reaction was removed
+            # Only clear/update natively if a natively-supported reaction was removed
             # (or no removed list was specified). Unsupported removals are ignored.
             if envelope.removed and not any(supports_native_reaction((e,)) for e in envelope.removed):
                 return DeliveryResult(DeliveryStatus.CONFIRMED)
-            native_target = tuple(e for e in reactions if supports_native_reaction((e,)))
+            supported_remaining = [e for e in reactions if supports_native_reaction((e,))]
+            native_target = (supported_remaining[-1],) if supported_remaining else ()
             return await self._set_native_reaction(envelope, message_id, native_target)
+        if len(reactions) > 1:
+            added_native = [e for e in envelope.added if supports_native_reaction((e,))]
+            if added_native:
+                return await self._set_native_reaction(envelope, message_id, (added_native[-1],))
+            delivery = reaction_as_delivery(envelope, quote=self.config.reaction_quote)
+            if delivery is None:
+                return DeliveryResult(DeliveryStatus.CONFIRMED)
+            return await self.deliver(delivery)
         if not supports_native_reaction(reactions):
             # Replacing a native reaction with an unsupported emoji clears the
             # old native reaction first so both don't remain visible.
@@ -192,23 +203,43 @@ class TelegramSender:
             if error is not None:
                 return error
 
+        failures = []
         for label, field, method, media, cap in (
             ("image", "photo", "sendPhoto", envelope.images, min(PHOTO_CAP, self.config.max_image_bytes)),
             ("file", "document", "sendDocument", envelope.files, min(UPLOAD_CAP, self.config.max_file_bytes)),
             ("video", "video", "sendVideo", envelope.videos, min(UPLOAD_CAP, self.config.max_video_upload_bytes)),
         ):
             for descriptor in media:
+                known_size = descriptor.get("oversize_bytes")
+                if descriptor.get("oversize_exceeded") or (type(known_size) is int and known_size > cap):
+                    if type(known_size) is int and known_size > cap:
+                        failures.append(f"Telegram {label} exceeds upload limit ({known_size} > {cap} bytes)")
+                    else:
+                        failures.append(f"Telegram {label} exceeds upload limit (>{cap} bytes)")
+                    continue
                 data = descriptor.get("data")
+                if (not isinstance(data, (bytes, bytearray)) or not data) and isinstance(descriptor.get("url"), str):
+                    try:
+                        data = await self.client.download_url(descriptor["url"], cap, label=label)
+                    except (ValueError, TelegramAPIError) as exc:
+                        failures.append(str(exc))
+                        continue
                 if isinstance(data, (bytes, bytearray)) and len(data) > cap:
-                    return failure(f"Telegram {label} exceeds upload limit ({len(data)} > {cap} bytes)")
+                    failures.append(f"Telegram {label} exceeds upload limit ({len(data)} > {cap} bytes)")
+                    continue
                 if not isinstance(data, (bytes, bytearray)) or not data:
-                    return failure(f"Telegram {label} preparation failed (file bytes required)")
+                    failures.append(f"Telegram {label} preparation failed (file bytes required)")
+                    continue
                 name = descriptor.get("filename")
                 if not isinstance(name, str) or not name.strip():
                     name = {"image": "image.jpg", "file": "file.bin", "video": "video.mp4"}[label]
                 error = await send(method, files={field: (name, bytes(data))})
                 if error is not None:
-                    return error
+                    if error.status == DeliveryStatus.UNKNOWN:
+                        return error
+                    failures.append(error.reason or f"Telegram {label} rejected")
+        if failures:
+            return failure("; ".join(failures))
         if not receipts:
             return failure("Empty Telegram delivery")
         return DeliveryResult(DeliveryStatus.CONFIRMED, receipts)

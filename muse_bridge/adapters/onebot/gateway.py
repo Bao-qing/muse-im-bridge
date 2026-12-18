@@ -65,8 +65,10 @@ class OneBotGateway:
         self.route = route or DIRECT_ROUTE
         self.self_id: Optional[str] = None
         self._running = False
+        self._sleep_task: Optional[asyncio.Task] = None
         self._ws = None
         self._connect_tasks: set[asyncio.Task] = set()
+        self._dispatch_tasks: set[asyncio.Task] = set()
 
     async def start(self) -> None:
         if websockets is None:
@@ -118,18 +120,22 @@ class OneBotGateway:
                             if raw_sid:
                                 sid = str(raw_sid).strip()
                                 if sid and sid != self.self_id:
+                                    prev_sid = self.self_id
                                     self.self_id = sid
                                     if self.on_self_id is not None:
                                         try:
                                             self.on_self_id(sid)
                                         except Exception as e:
+                                            self.self_id = prev_sid
                                             logger.error("OneBot self_id callback failed: %s", safe_error(e))
                             continue
                         # "message_sent" (the bot's own messages) is never dispatched.
                         if post_type == "message":
                             _trace_gateway("dispatch", connection_id,
                                            post_type="message")
-                            asyncio.create_task(self._safe_dispatch(event))
+                            task = asyncio.create_task(self._safe_dispatch(event))
+                            self._dispatch_tasks.add(task)
+                            task.add_done_callback(self._dispatch_tasks.discard)
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -138,18 +144,30 @@ class OneBotGateway:
                 if not self._running:
                     break
                 logger.warning("OneBot WS connection error; reconnecting in %.0fs: %s", backoff, safe_error(e))
-                await asyncio.sleep(backoff)
+                self._sleep_task = asyncio.create_task(asyncio.sleep(backoff))
+                try:
+                    await self._sleep_task
+                except asyncio.CancelledError:
+                    if not self._running:
+                        break
+                    raise
+                finally:
+                    self._sleep_task = None
                 backoff = min(backoff * 2, MAX_BACKOFF_S)
             finally:
                 self._ws = None
 
     async def stop(self) -> None:
         self._running = False
-        tasks = [t for t in self._connect_tasks if not t.done()]
+        if self._sleep_task is not None and not self._sleep_task.done():
+            self._sleep_task.cancel()
+        tasks = [t for t in (*self._connect_tasks, *self._dispatch_tasks) if not t.done()]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        self._connect_tasks.clear()
+        self._dispatch_tasks.clear()
         ws = self._ws
         if ws is not None:
             try:

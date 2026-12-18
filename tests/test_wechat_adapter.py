@@ -144,6 +144,33 @@ class TestWeChatSender(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ok)
             self.assertEqual(ids, ["101", "102"])
 
+    async def test_oversize_media_skips_to_deliver_text_and_reports_oversize_clause(self):
+        from muse_bridge.adapters.wechat.outbound import WeChatSenderTransport
+        from muse_bridge.adapters.wechat.sender import WeChatSender
+        from muse_bridge.core.delivery import DeliveryEnvelope, DeliveryStatus
+        from muse_bridge.gateway.delivery import _oversize_fallback_notices
+
+        with tempfile.TemporaryDirectory() as root:
+            state = saved_state(root)
+            state.remember_message("owner", "A", "TA")
+            client = mock.Mock(send_message=mock.AsyncMock(return_value={"message_id": "m-txt"}))
+            cfg = config()
+            cfg.max_video_upload_bytes = 10
+            sender = WeChatSender(client, state, cfg, mock.Mock())
+            transport = WeChatSenderTransport(cfg, sender)
+            env = DeliveryEnvelope(
+                "oversize-vid", "private", "owner", "body text",
+                videos=({"data": b"V" * 25, "filename": "big.mp4"},),
+            )
+            result = await transport.deliver(env)
+            self.assertEqual(result.status, DeliveryStatus.PARTIAL)
+            self.assertEqual(len(result.receipts), 1)
+            self.assertEqual(client.send_message.await_count, 1)
+            self.assertEqual(client.send_message.call_args.args[0]["item_list"][0]["text_item"]["text"], "body text")
+            notices = _oversize_fallback_notices(result.reason)
+            self.assertEqual(len(notices), 1)
+            self.assertIn("视频", notices[0])
+
 class TestWeChatParsing(unittest.TestCase):
     def test_no_secret_raw_event_or_media_filename_path(self):
         from muse_bridge.adapters.wechat.adapter import parse_event
@@ -617,10 +644,16 @@ class TestWeChatIntake(unittest.IsolatedAsyncioTestCase):
             adapter, muse, client = make_adapter(root)
             adapter.handle_inbound = mock.AsyncMock(side_effect=["retryable", "handled"])
             with self.assertRaises(IntakeRetryable):
-                await adapter.handle_batch([event("A")])
-            self.assertEqual(adapter.state.message_status("owner", "A"), "accepted")
-            await adapter.handle_batch([event("A")])
-            self.assertEqual(adapter.state.message_status("owner", "A"), "handled")
+                await adapter.handle_batch([event("A"), event("A2")])
+            self.assertEqual(adapter.state.message_status("owner", "A"), "retryable")
+            self.assertEqual(adapter.state.message_status("owner", "A2"), "retryable")
+            # Restarting (running recover_inputs) must NOT drop confirmed retryable or unprocessed batch messages
+            restarted, _, _ = make_adapter(root, WeChatState(root))
+            restarted.handle_inbound = mock.AsyncMock(return_value="handled")
+            await restarted.handle_batch([event("A"), event("A2")])
+            self.assertEqual(restarted.state.message_status("owner", "A"), "handled")
+            self.assertEqual(restarted.state.message_status("owner", "A2"), "handled")
+            self.assertEqual(restarted.handle_inbound.await_count, 2)
         for error in (TimeoutError("unconfirmed"), RuntimeError("status 404: session not found")):
             with self.subTest(error=error), tempfile.TemporaryDirectory() as root:
                 adapter, muse, client = make_adapter(root)

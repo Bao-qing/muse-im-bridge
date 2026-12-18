@@ -57,9 +57,11 @@ class ApprovalEventStream:
                 if not self.stop.is_set():
                     logger.warning("Approval event stream disconnected; resynchronizing. error=%s", safe_error(exc))
             finally:
-                if generation is not None:
-                    p.end_approval_stream(generation)
-                if client is not None:
-                    with contextlib.suppress(Exception):
-                        client.close()
+                try:
+                    if generation is not None:
+                        p.end_approval_stream(generation)
+                finally:
+                    if client is not None:
+                        with contextlib.suppress(Exception):
+                            client.close()
             self.stop.wait(3)

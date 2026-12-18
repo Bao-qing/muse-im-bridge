@@ -31,6 +31,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from muse_bridge.config import constants
+from muse_bridge.core.state_file import atomic_json_write
 from muse_bridge.config.models import (
     AccessRequestsConfig,
     ApprovalConfig,
@@ -285,10 +286,17 @@ def _validate_proxy_url(raw: str) -> Optional[str]:
     val = (raw or "").strip()
     if not val or val.lower() in ("none", "clear", "direct", "无", "直连"):
         return None
-    if not val.startswith("http://") and not val.startswith("https://"):
+    if "://" not in val:
         val = "http://" + val
     parsed = urlsplit(val)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.port == 0:
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.port == 0
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ValueError("代理地址格式无效，请输入如 http://127.0.0.1:7890 的 HTTP(S) 地址")
     return val
 
@@ -310,10 +318,7 @@ def _backup_config_file(file_path: str) -> Optional[str]:
 
 
 def _save_json_file(file_path: str, data: dict) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    atomic_json_write(file_path, data)
 
 
 def _load_json_file(file_path: str) -> dict:
@@ -687,7 +692,7 @@ async def _probe_onebot_ws_async(
     try:
         import websockets
     except ImportError:
-        return True, "未安装 websockets，跳过 WS 探测"
+        return False, "未安装 websockets，无法探测 WS"
 
     from muse_bridge.adapters.onebot.gateway import connect_url
 
@@ -749,7 +754,7 @@ def _probe_onebot(
     if http_ok and not ws_ok:
         return False, f"HTTP 正常 ({http_msg})，但 WebSocket 连接失败 ({ws_msg})；请确认 NapCat 已开启正向 WS 且端口/Token 一致", info
     if not http_ok and ws_ok:
-        return True, f"WS 连接正常（HTTP 探测未返回: {http_msg}）", info
+        return False, f"WS 连接正常，但 HTTP API 不可达 ({http_msg})；出站回复依赖 HTTP 接口", info
     return False, f"HTTP 失败 ({http_msg})；WS 失败 ({ws_msg})", info
 
 
@@ -881,6 +886,8 @@ async def _listen_and_claim_channels(
         except Exception as exc:
             logger.debug("发送确认回复遇到异常 (%s): %s", ch, safe_error(exc))
 
+    startup_done = False
+
     def _record_claim(ch: str, user_id: str, chat_type: str, target_id: str, msg_id: Optional[str]) -> None:
         if ch in captured:
             return
@@ -888,7 +895,7 @@ async def _listen_and_claim_channels(
         print(f"\n🎉 [{CHANNEL_LABELS[ch]}] 捕获消息！用户: {user_id} ({chat_type}: {target_id})")
         ack_tasks.append(asyncio.create_task(_send_claim_ack(ch, user_id, chat_type, target_id, msg_id)))
         _print_progress()
-        if all(c in captured for c in active_channels):
+        if startup_done and active_channels and all(c in captured for c in active_channels):
             all_done.set()
 
     # 1. QQ 网关
@@ -1048,6 +1055,10 @@ async def _listen_and_claim_channels(
     if not active_channels:
         print("⚠️  没有可用于实时监听的渠道，将进入手动认领/跳过流程。")
         return captured
+
+    startup_done = True
+    if all(c in captured for c in active_channels):
+        all_done.set()
 
     print("\n" + "*" * 60)
     print("📡 实时认领监听已启动！请在下列已启用的聊天机器人中发送任意消息（私聊或群聊均可）：")
@@ -2842,7 +2853,7 @@ def _configure_wechat_guided(
             print("ℹ️  已启用微信适配器，之后可随时在控制台的「账号登录」或运行 python main.py --wechat-login 扫码。")
             return "ready", current, "已启用（待扫码）"
         elif choice == "5":
-            editor = FullConfigEditor({"adapters": {"wechat": current}})
+            editor = FullConfigEditor({"network": net, "adapters": {"wechat": current}})
             editor._edit_wechat_category()
             current = editor.data["adapters"].get("wechat", current)
         elif choice == "6":
@@ -3288,7 +3299,8 @@ class FirstRunWizard:
             print(f"📦 已将原有配置文件备份至: {backup_path}")
 
         # 确定主会话与 Muse 节点（保留已有非向导字段）
-        existing_muse = self.existing_data.get("muse", {}) if self.preserve_muse else {}
+        raw_existing_muse = self.existing_data.get("muse") if self.preserve_muse else {}
+        existing_muse = raw_existing_muse if isinstance(raw_existing_muse, dict) else {}
         main_session_id = existing_muse.get("session_id") or str(uuid.uuid4())
         muse_section: Dict[str, Any] = {
             "cookies_file": existing_muse.get("cookies_file") or "cookies.json",
@@ -3296,7 +3308,7 @@ class FirstRunWizard:
             "session_id": main_session_id,
             "proxy": self.muse_proxy,
         }
-        for keep_key in ("host", "client_ip", "timezone", "approval"):
+        for keep_key in ("vm_id", "host", "client_ip", "timezone", "approval"):
             if keep_key in existing_muse:
                 muse_section[keep_key] = copy.deepcopy(existing_muse[keep_key])
 
@@ -3584,6 +3596,14 @@ class BridgeConsole:
             return bool(entry.get("enabled", True))
         return bool(entry.get("enabled", False))
 
+    @staticmethod
+    def _normalize_admin_list(raw: Any) -> List[str]:
+        if isinstance(raw, list):
+            return [str(a) for a in raw if a is not None and not isinstance(a, bool) and str(a).strip()]
+        if isinstance(raw, (str, int)) and not isinstance(raw, bool) and str(raw).strip():
+            return [str(raw).strip()]
+        return []
+
     def _channel_dashboard_line(self, ch: str) -> str:
         adapters = self.data.get("adapters", {})
         entry = adapters.get(ch, {}) if isinstance(adapters, dict) else {}
@@ -3592,16 +3612,16 @@ class BridgeConsole:
         if not enabled:
             return status
         if ch == "qq":
-            admins = entry.get("admin_id") or []
+            admins = self._normalize_admin_list(entry.get("admin_id"))
             app_id = entry.get("app_id") or "未填 AppID"
             return f"{status} | AppID: {app_id} | 管理员 {len(admins)} 人"
         if ch == "onebot":
-            admins = entry.get("admin_id") or []
+            admins = self._normalize_admin_list(entry.get("admin_id"))
             base = entry.get("base_url") or "未填地址"
             trig = entry.get("group_trigger", constants.DEFAULT_ONEBOT_GROUP_TRIGGER)
             return f"{status} | {base} | 管理员 {len(admins)} 人 | 群模式: {trig}"
         if ch == "telegram":
-            admins = entry.get("admin_id") or []
+            admins = self._normalize_admin_list(entry.get("admin_id"))
             trig = entry.get("group_trigger", "at")
             proxy_mode = entry.get("proxy", "worker")
             return f"{status} | 代理: {proxy_mode} | 管理员 {len(admins)} 人 | 群模式: {trig}"
@@ -3707,12 +3727,15 @@ class BridgeConsole:
         missing = _missing_required_credentials(ch, entry)
 
         if ch == "wechat":
-            net_data = self.data.setdefault("network", {})
+            net_base = self.data.get("network") if isinstance(self.data.get("network"), dict) else {}
             if missing:
                 print("⚠️  微信尚未检测到本地登录账号。")
                 if _prompt_bool("是否现在进入微信配置 / 扫码登录？（选 N 取消启用）", True):
-                    status, cfg, _ = _configure_wechat_guided(entry, network_data=net_data)
+                    net_draft = copy.deepcopy(net_base)
+                    status, cfg, _ = _configure_wechat_guided(entry, network_data=net_draft)
                     if status in ("ready", "unverified") and cfg is not None:
+                        if net_draft != net_base:
+                            self.data["network"] = net_draft
                         adapters["wechat"] = cfg
                         self._ensure_qq_explicit_state()
                         self._modified = True
@@ -3723,8 +3746,11 @@ class BridgeConsole:
                     print("已取消启用微信适配器。")
                 return
             if _prompt_bool("已检测到微信本地登录态，启用前是否需要重新配置或重新扫码", False):
-                status, cfg, _ = _configure_wechat_guided(entry, network_data=net_data)
+                net_draft = copy.deepcopy(net_base)
+                status, cfg, _ = _configure_wechat_guided(entry, network_data=net_draft)
                 if status in ("ready", "unverified") and cfg is not None:
+                    if net_draft != net_base:
+                        self.data["network"] = net_draft
                     adapters["wechat"] = cfg
                     self._ensure_qq_explicit_state()
                     self._modified = True
@@ -3808,9 +3834,12 @@ class BridgeConsole:
                     except Exception:
                         print("❌ 无法读取本地微信状态。")
                 elif act == "4":
-                    net_data = self.data.setdefault("network", {})
-                    status, cfg, _ = _configure_wechat_guided(entry, network_data=net_data)
+                    net_base = self.data.get("network") if isinstance(self.data.get("network"), dict) else {}
+                    net_draft = copy.deepcopy(net_base)
+                    status, cfg, _ = _configure_wechat_guided(entry, network_data=net_draft)
                     if status in ("ready", "unverified") and cfg is not None:
+                        if net_draft != net_base:
+                            self.data["network"] = net_draft
                         adapters["wechat"] = cfg
                         self._ensure_qq_explicit_state()
                         self._modified = True
@@ -3862,17 +3891,20 @@ class BridgeConsole:
     def _guided_update_channel(self, ch: str) -> None:
         adapters = self.data.setdefault("adapters", {})
         existing = adapters.get(ch, {}) if isinstance(adapters.get(ch), dict) else {}
-        net_data = self.data.setdefault("network", {})
+        net_base = self.data.get("network") if isinstance(self.data.get("network"), dict) else {}
+        net_draft = copy.deepcopy(net_base)
         if ch == "qq":
-            status, cfg, _ = _configure_qq_interactive(existing, network_data=net_data)
+            status, cfg, _ = _configure_qq_interactive(existing, network_data=net_draft)
         elif ch == "onebot":
-            status, cfg, _ = _configure_onebot_interactive(existing, network_data=net_data)
+            status, cfg, _ = _configure_onebot_interactive(existing, network_data=net_draft)
         elif ch == "telegram":
-            status, cfg, _ = _configure_telegram_interactive(existing, network_data=net_data)
+            status, cfg, _ = _configure_telegram_interactive(existing, network_data=net_draft)
         else:
             return
         if status not in ("ready", "unverified") or cfg is None:
             return
+        if net_draft != net_base:
+            self.data["network"] = net_draft
         target = adapters.setdefault(ch, {})
         target.update(cfg)
         target["enabled"] = True
@@ -3886,24 +3918,29 @@ class BridgeConsole:
 
     def _daily_claim_for_channel(self, ch: str) -> None:
         adapters = self.data.setdefault("adapters", {})
-        entry = adapters.get(ch, {})
-        if not isinstance(entry, dict):
+        entry = adapters.get(ch)
+        if not isinstance(entry, dict) or _missing_required_credentials(ch, entry):
             print("⚠️  请先配置该渠道凭据。")
             return
-        net_cfg = ConfigLoader._network_from_raw(self.data)
+        try:
+            net_cfg = ConfigLoader._network_from_raw(self.data)
+        except Exception as exc:
+            print(f"❌ 全局网络配置无效，无法启动认领: {safe_error(exc)}")
+            return
         results = asyncio.run(_listen_and_claim_channels([ch], {ch: entry}, network=net_cfg))
         if ch not in results:
             print("ℹ️  未收到认领消息，配置未更改。")
             return
         uid, ctype, tid, _ = results[ch]
-        admins = list(entry.get("admin_id") or [])
+        admins = self._normalize_admin_list(entry.get("admin_id"))
         if uid not in admins and _prompt_bool(f"是否将用户 {uid} 添加为 {CHANNEL_LABELS[ch]} 管理员", True):
             admins.append(uid)
             entry["admin_id"] = admins
             self._modified = True
 
         wl = entry.setdefault("whitelist", {})
-        priv = list(wl.get("private") or [])
+        priv_raw = wl.get("private")
+        priv = list(priv_raw) if isinstance(priv_raw, list) else ([str(priv_raw)] if priv_raw else [])
         if uid not in priv:
             priv.append(uid)
             wl["private"] = priv
@@ -3932,27 +3969,30 @@ class BridgeConsole:
     def _probe_single_channel(self, ch: str) -> bool:
         adapters = self.data.get("adapters", {})
         entry = adapters.get(ch, {}) if isinstance(adapters, dict) else {}
-        if ch == "qq":
-            net_cfg = ConfigLoader._network_from_raw(self.data)
-            ok, msg = _probe_qq(entry.get("app_id", ""), entry.get("app_secret", ""), entry.get("proxy", "none"), net_cfg)
-        elif ch == "onebot":
-            net_cfg = ConfigLoader._network_from_raw(self.data)
-            ok, msg, _ = _probe_onebot(
-                entry.get("base_url", ""),
-                entry.get("access_token", ""),
-                entry.get("ws_url", ""),
-                entry.get("proxy", "none"),
-                net_cfg,
-            )
-        elif ch == "telegram":
-            net_cfg = ConfigLoader._network_from_raw(self.data)
-            ok, msg, _ = _probe_telegram(entry.get("bot_token", ""), entry.get("proxy", "worker"), net_cfg)
-        elif ch == "wechat":
-            status_text = _wechat_local_status_text(entry)
-            ok = status_text == "本地已登录"
-            msg = f"微信离线状态检查（不连接微信）: {status_text}"
-        else:
-            ok, msg = False, "未知渠道"
+        try:
+            if ch == "qq":
+                net_cfg = ConfigLoader._network_from_raw(self.data)
+                ok, msg = _probe_qq(entry.get("app_id", ""), entry.get("app_secret", ""), entry.get("proxy", "none"), net_cfg)
+            elif ch == "onebot":
+                net_cfg = ConfigLoader._network_from_raw(self.data)
+                ok, msg, _ = _probe_onebot(
+                    entry.get("base_url", ""),
+                    entry.get("access_token", ""),
+                    entry.get("ws_url", ""),
+                    entry.get("proxy", "none"),
+                    net_cfg,
+                )
+            elif ch == "telegram":
+                net_cfg = ConfigLoader._network_from_raw(self.data)
+                ok, msg, _ = _probe_telegram(entry.get("bot_token", ""), entry.get("proxy", "worker"), net_cfg)
+            elif ch == "wechat":
+                status_text = _wechat_local_status_text(entry)
+                ok = status_text == "本地已登录"
+                msg = f"微信离线状态检查（不连接微信）: {status_text}"
+            else:
+                ok, msg = False, "未知渠道"
+        except Exception as exc:
+            ok, msg = False, f"配置无效: {safe_error(exc)}"
         icon = "✅" if ok else "❌"
         print(f"  {icon} [{CHANNEL_LABELS[ch]}] {msg}")
         return ok

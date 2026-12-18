@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import json
 
 from ..config.models import ChatConfig
@@ -15,6 +17,26 @@ logger = get_logger(__name__)
 
 # Commands that change which session a chat uses, or the account itself.
 ADMIN_COMMANDS = frozenset({"login", "switch", "delete", "rename", "archive", "unarchive", "new"})
+
+
+_HELD_SESSION_LOCK: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_held_session_lock_sid", default=None
+)
+
+
+@contextlib.asynccontextmanager
+async def _session_guard(ctx, session_id: str):
+    gateway = getattr(ctx, "gateway", None)
+    held_sid = _HELD_SESSION_LOCK.get()
+    if session_id and session_id != held_sid and gateway is not None:
+        async with gateway.session_lock(session_id):
+            token = _HELD_SESSION_LOCK.set(session_id)
+            try:
+                yield
+            finally:
+                _HELD_SESSION_LOCK.reset(token)
+    else:
+        yield
 
 
 class InboundPipeline:
@@ -109,7 +131,9 @@ class InboundPipeline:
                     info[label] = value.strip()
             content = "【群消息发送者 " + json.dumps(info, ensure_ascii=False) + "】\n" + content
         try:
-            return await self._forward(ctx, target_type, target_id, content, attachments, msg_id, can_manage, references, event)
+            return await self._forward(
+                ctx, target_type, target_id, content, attachments, msg_id, can_manage, references, event,
+            )
         finally:
             # /stop is a native Muse command, not a local CommandHandler action.
             # Finish after forwarding so track_session cannot restart typing.
@@ -143,8 +167,8 @@ class InboundPipeline:
         if not await asyncio.to_thread(ctx.muse_service.token_manager.has_credentials):
             return "ignored"
         muse_mid = reference.muse_id
+        await ctx.outbound_pusher.ensure_baseline(session_id)
         async with ctx.outbound_pusher.reaction_lock(session_id, muse_mid):
-            await ctx.outbound_pusher.ensure_baseline(session_id)
             state = ctx.outbound_pusher.reference_store.reaction_state(session_id, muse_mid)
             prev_seq, current = state if state is not None else (0, [])
             changed = False
@@ -190,7 +214,7 @@ class InboundPipeline:
         if not chat_session_id:
             chat_session_id = "（尚未创建，发送第一条消息后自动建立）"
         try:
-            if cmd_name not in ("help", "__help__", "__usage_hint__", "new"):
+            if cmd_name not in ("help", "__help__", "__usage_hint__", "new", "current"):
                 client = await asyncio.to_thread(ctx.muse_service.create_client)
                 await asyncio.to_thread(client.connect)
             # Persistence is handled by SessionMapper.bind
@@ -206,12 +230,14 @@ class InboundPipeline:
             if cmd_name in {"stop", "delete", "archive"} or new_sid != chat_session_id:
                 await ctx.adapter.activity(target_id, chat_session_id, "finished", kind=target_type)
             if new_sid != chat_session_id:
-                ctx.session_mapper.bind(target_type, target_id, new_sid)
-                if cmd_name == "new":
-                    ctx.outbound_pusher.track_session(new_sid, fresh=True)
-                else:
-                    # Bound to an existing session: never replay its old history.
-                    await ctx.outbound_pusher.ensure_baseline(new_sid)
+                async with _session_guard(ctx, new_sid):
+                    ctx.session_mapper.bind(target_type, target_id, new_sid)
+                    ctx.muse_service.interactions.managed_sessions.add(new_sid)
+                    if cmd_name == "new":
+                        ctx.outbound_pusher.track_session(new_sid, fresh=True)
+                    else:
+                        # Bound to an existing session: never replay its old history.
+                        await ctx.outbound_pusher.ensure_baseline(new_sid)
         except CommandError as e:
             reply = str(e)
         except ApprovalBlocked as e:
@@ -271,45 +297,48 @@ class InboundPipeline:
                         and can_manage and ctx.muse_service.config.session_id):
                     if not ctx.session_mapper.current("private", target_id):
                         ctx.session_mapper.bind("private", target_id, ctx.muse_service.config.session_id)
+                        ctx.muse_service.interactions.managed_sessions.add(ctx.muse_service.config.session_id)
 
                 # Resolve which Muse session this chat talks to
                 session_id, created = ctx.session_mapper.resolve(target_type, target_id)
-                if created:
-                    ctx.outbound_pusher.track_session(session_id, fresh=True)
-                    logger.info('New isolated Muse session %s for %s:%s', session_id, target_type, target_id)
-                else:
-                    # Pre-bound / restored session: baseline once so old history is never replayed
-                    await ctx.outbound_pusher.ensure_baseline(session_id)
-
-                reference = ctx.outbound_pusher.reference_store.resolve_channel(
-                    session_id, target_type, target_id, references)
-                quote = {}
-                if reference:
-                    if reference.reply_target:
-                        quote["reply_to_target"] = reference.reply_target
+                ctx.muse_service.interactions.managed_sessions.add(session_id)
+                async with _session_guard(ctx, session_id):
+                    if created:
+                        ctx.outbound_pusher.track_session(session_id, fresh=True)
+                        logger.info('New isolated Muse session %s for %s:%s', session_id, target_type, target_id)
                     else:
-                        quote["in_reply_to"] = reference.muse_id
-                elif references:
-                    content = "【引用消息未关联到当前会话】" + chr(10) + content
+                        # Pre-bound / restored session: baseline once so old history is never replayed
+                        await ctx.outbound_pusher.ensure_baseline(session_id)
 
-                # Post message to Muse in strict chronological order
-                post_started = True
-                sent_mid = await asyncio.to_thread(
-                    ctx.muse_service.post_message, session_id, content, attachments,
-                    ctx.config.file_ref_threshold_bytes, **quote)
-                if sent_mid and msg_id:
-                    ctx.outbound_pusher.reference_store.remember(
-                        session_id, target_type, target_id, sent_mid, own_references, content)
-                ctx.outbound_pusher.track_session(session_id)
-                turn_tracked = True
+                    reference = ctx.outbound_pusher.reference_store.resolve_channel(
+                        session_id, target_type, target_id, references)
+                    quote = {}
+                    if reference:
+                        if reference.reply_target:
+                            quote["reply_to_target"] = reference.reply_target
+                        else:
+                            quote["in_reply_to"] = reference.muse_id
+                    elif references:
+                        content = "【引用消息未关联到当前会话】" + chr(10) + content
 
-                # Preserve causal ownership independently of passive route lifetime.
-                ctx.outbound_pusher.remember_origin(session_id, sent_mid, target_type, target_id)
-                ctx.route_manager.register(sent_mid, target_type, target_id, msg_id)
-                logger.debug('Message delivered to Muse (mid=%s), route registered for %s:%s', sent_mid, target_type, target_id)
-                trace_event(f"{ctx.name}.adapter", "route.registered", session_id=session_id, sent_mid=sent_mid,
-                            target_type=target_type, target_id=target_id, msg_id=msg_id)
-                return "handled" if sent_mid else "unknown"
+                    # Post message to Muse in strict chronological order
+                    post_started = True
+                    sent_mid = await asyncio.to_thread(
+                        ctx.muse_service.post_message, session_id, content, attachments,
+                        ctx.config.file_ref_threshold_bytes, **quote)
+                    if sent_mid and msg_id:
+                        ctx.outbound_pusher.reference_store.remember(
+                            session_id, target_type, target_id, sent_mid, own_references, content)
+                    ctx.outbound_pusher.track_session(session_id)
+                    turn_tracked = True
+
+                    # Preserve causal ownership independently of passive route lifetime.
+                    ctx.outbound_pusher.remember_origin(session_id, sent_mid, target_type, target_id)
+                    ctx.route_manager.register(sent_mid, target_type, target_id, msg_id)
+                    logger.debug('Message delivered to Muse (mid=%s), route registered for %s:%s', sent_mid, target_type, target_id)
+                    trace_event(f"{ctx.name}.adapter", "route.registered", session_id=session_id, sent_mid=sent_mid,
+                                target_type=target_type, target_id=target_id, msg_id=msg_id)
+                    return "handled" if sent_mid else "unknown"
             except ApprovalBlocked as e:
                 await ctx.send_reply(target_type, target_id, str(e), msg_id)
                 return "handled"
@@ -331,18 +360,20 @@ class InboundPipeline:
                     # A failed recovery POST is never replayed again.
                     try:
                         new_sid = ctx.session_mapper.new_session(target_type, target_id)
-                        ctx.outbound_pusher.track_session(new_sid, fresh=True)
-                        sent_mid = await asyncio.to_thread(
-                            ctx.muse_service.post_message, new_sid, content, attachments,
-                            ctx.config.file_ref_threshold_bytes)
-                        if sent_mid and msg_id:
-                            ctx.outbound_pusher.reference_store.remember(
-                                new_sid, target_type, target_id, sent_mid, own_references, content)
-                        ctx.outbound_pusher.track_session(new_sid)
-                        turn_tracked = True
-                        ctx.outbound_pusher.remember_origin(new_sid, sent_mid, target_type, target_id)
-                        ctx.route_manager.register(sent_mid, target_type, target_id, msg_id)
-                        return "handled" if sent_mid else "unknown"
+                        ctx.muse_service.interactions.managed_sessions.add(new_sid)
+                        async with _session_guard(ctx, new_sid):
+                            ctx.outbound_pusher.track_session(new_sid, fresh=True)
+                            sent_mid = await asyncio.to_thread(
+                                ctx.muse_service.post_message, new_sid, content, attachments,
+                                ctx.config.file_ref_threshold_bytes)
+                            if sent_mid and msg_id:
+                                ctx.outbound_pusher.reference_store.remember(
+                                    new_sid, target_type, target_id, sent_mid, own_references, content)
+                            ctx.outbound_pusher.track_session(new_sid)
+                            turn_tracked = True
+                            ctx.outbound_pusher.remember_origin(new_sid, sent_mid, target_type, target_id)
+                            ctx.route_manager.register(sent_mid, target_type, target_id, msg_id)
+                            return "handled" if sent_mid else "unknown"
                     except Exception as recovery_error:
                         logger.error('Missing-session recovery unconfirmed: %s', safe_error(recovery_error))
                         await ctx.send_command_output(target_type, target_id,

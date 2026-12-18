@@ -52,7 +52,7 @@ def muse_http_hooks(route: NetworkRoute | None = None) -> dict | None:
             or url.host != base.hostname
             or url.port not in (None, 443)
             or not any(
-                url.path.startswith(f"/{scheme}/{host}/")
+                url.path == f"/{scheme}/{host}" or url.path.startswith(f"/{scheme}/{host}/")
                 for scheme in ("https", "http")
                 for host in ("muse.ai", "auth.muse.ai")
             )

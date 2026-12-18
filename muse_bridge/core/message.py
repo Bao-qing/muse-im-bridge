@@ -120,6 +120,9 @@ def split_markdown(text: str, limit: int) -> List[str]:
         chunks.append("\n".join(out))
         cur = [fence["open"]] if fence else []
 
+    def _cur_len() -> int:
+        return sum(len(l) for l in cur) + len(cur)
+
     for raw in text.split("\n"):
         line_len = len(raw)
         if fence is not None:
@@ -130,22 +133,28 @@ def split_markdown(text: str, limit: int) -> List[str]:
         else:
             opened = _fence_open(raw)
             if opened:
+                open_overhead = len(opened["close"]) + 1
+                if cur and _cur_len() + line_len + open_overhead > limit:
+                    flush()
                 fence = opened
+                cur.append(raw)
+                continue
 
         overhead = len(fence["close"]) + 1 if fence else 0
-        current_len = sum(len(l) for l in cur) + len(cur)
-        if current_len + line_len + overhead > limit and cur:
-            flush()
+        if _cur_len() + line_len + overhead > limit and cur:
+            if not (fence is not None and len(cur) == 1 and cur[0] == fence["open"]):
+                flush()
 
-        if len(raw) + overhead > limit:
-            sub_limit = max(10, limit - overhead)
+        avail = limit - overhead - _cur_len()
+        if line_len > avail:
             start = 0
-            while start < len(raw):
-                part = raw[start : start + sub_limit]
+            while start < line_len:
+                step = max(1, limit - overhead - _cur_len())
+                part = raw[start : start + step]
                 cur.append(part)
-                if start + sub_limit < len(raw):
+                start += step
+                if start < line_len:
                     flush()
-                start += sub_limit
         else:
             cur.append(raw)
 

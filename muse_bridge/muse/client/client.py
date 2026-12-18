@@ -168,10 +168,12 @@ class PushSubscription:
             except TimeoutError:
                 continue
             except Exception as e:
+                self._client.close()
                 raise ConnectionLost(f"push stream lost: {e}") from e
             try:
                 pt = self._client._recv_cs.decrypt(frame)
             except Exception as e:
+                self._client.close()
                 raise ConnectionLost(f"push decrypt failed: {e}") from e
             full = self._client._reasm.feed(pt)
             if full is None:
@@ -192,6 +194,9 @@ class PushSubscription:
                     return events
                 if self._ended:
                     raise ConnectionLost("push subscription ended")
+            elif kind == "reset":
+                self._ended = True
+                raise ConnectionLost("push subscription reset")
         events.extend(self.drain_events())
         return events
 
@@ -231,6 +236,8 @@ class MuseClient:
             sub.feed_bytes(detail.get("data", b""))
         elif kind == "response" and detail.get("body"):
             sub.feed_bytes(detail["body"])
+        elif kind == "reset":
+            sub._ended = True
         if detail.get("end_body"):
             sub._ended = True
 
@@ -253,10 +260,12 @@ class MuseClient:
             except TimeoutError:
                 continue
             except Exception as e:
+                self.close()
                 raise ConnectionLost(f"push stream lost: {e}") from e
             try:
                 pt = self._recv_cs.decrypt(frame)
             except Exception as e:
+                self.close()
                 raise ConnectionLost(f"push decrypt failed: {e}") from e
             full = self._reasm.feed(pt)
             if full is None:
@@ -342,13 +351,15 @@ class MuseClient:
             try:
                 _, frame = self._ws.recv(
                     timeout=min(20, max(0.05, deadline - time.time())))
-            except ConnectionError as e:
-                raise ConnectionLost(f"gateway connection lost: {e}") from e
-            except Exception:
+            except TimeoutError:
                 continue
+            except Exception as e:
+                self.close()
+                raise ConnectionLost(f"gateway connection lost: {e}") from e
             try:
                 pt = self._recv_cs.decrypt(frame)
             except Exception as e:
+                self.close()
                 raise ConnectionLost(f"transport decrypt failed: {e}") from e
             full = self._reasm.feed(pt)
             if full is None:
@@ -368,6 +379,8 @@ class MuseClient:
                 chunks.append(detail["data"])
                 if detail["end_body"]:
                     break
+            elif kind == "reset":
+                raise ConnectionLost("rpc stream reset by server")
         return status, chunks
 
     @observed("muse.rpc")
@@ -389,7 +402,8 @@ class MuseClient:
             # next Noise nonce, in order, under one chunk_id.
             for frame in chunked_transport_frames(env):
                 self._ws.send(self._send_cs.encrypt(frame))
-        except ConnectionError as e:
+        except Exception as e:
+            self.close()
             raise ConnectionLost(f"gateway send failed: {e}") from e
         status, chunks = self._read_stream_to_end(seq, timeout)
         if status is None:
@@ -839,7 +853,8 @@ class MuseClient:
             json.dumps(payload).encode())
         try:
             self._ws.send(self._send_cs.encrypt(transport_frame(env)))
-        except ConnectionError as e:
+        except Exception as e:
+            self.close()
             raise ConnectionLost(f"gateway send failed: {e}") from e
         buf = b""
         deadline = time.time() + timeout
@@ -887,13 +902,15 @@ class MuseClient:
             try:
                 _, frame = self._ws.recv(
                     timeout=min(10, max(0.1, deadline - time.time())))
-            except ConnectionError as e:
-                raise ConnectionLost(f"gateway connection lost: {e}") from e
-            except Exception:
+            except TimeoutError:
                 continue
+            except Exception as e:
+                self.close()
+                raise ConnectionLost(f"gateway connection lost: {e}") from e
             try:
                 pt = self._recv_cs.decrypt(frame)
             except Exception as e:
+                self.close()
                 raise ConnectionLost(f"transport decrypt failed: {e}") from e
             full = self._reasm.feed(pt)
             if full is None:
@@ -917,6 +934,8 @@ class MuseClient:
                     buf += data
                 if detail.get("end_body"):
                     raise SubscribeError("subscribe stream ended without ACK")
+            elif kind == "reset":
+                raise SubscribeError("subscribe stream reset by server")
         raise SubscribeError(f"subscribe timed out after {timeout}s")
 
     def wait_push(self, sub, session_id, text, sent_mid, timeout=120,
@@ -1056,7 +1075,12 @@ class MuseClient:
                 raise TurnCancelled("wait cancelled by newer message")
             try:
                 events = self.get_history(session_id)
-            except (RPCError, ConnectionLost, MuseError) as e:
+            except ConnectionLost as e:
+                self.close()
+                log(f"history poll failed ({e}); retry")
+                time.sleep(poll_interval)
+                continue
+            except (RPCError, MuseError) as e:
                 log(f"history poll failed ({e}); retry")
                 time.sleep(poll_interval)
                 continue

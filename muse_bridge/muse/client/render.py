@@ -275,6 +275,14 @@ _WS_MIME = {".webp": "image/webp", ".png": "image/png",
             ".gif": "image/gif", ".bmp": "image/bmp"}
 
 
+def _path_ext(path: str, *, lower: bool = False) -> str:
+    base = path.rsplit("/", 1)[-1]
+    if "." not in base:
+        return ""
+    ext = "." + base.rsplit(".", 1)[-1]
+    return ext.lower() if lower else ext
+
+
 def extract_workspace_images(event: dict):
     """Image descriptors for Muse file-store images, which carry no
     URL at all: delta.presentation kind=image events whose payload
@@ -293,7 +301,7 @@ def extract_workspace_images(event: dict):
     path = payload.get("image_path") or ""
     if not path:
         return []
-    ext = "." + path.rsplit(".", 1)[-1].lower() if "." in path else ""
+    ext = _path_ext(path, lower=True)
     title = event.get("display_text") or ""
     name = title or path.rsplit("/", 1)[-1]
     return [{"workspace_path": path, "filename": name,
@@ -353,7 +361,7 @@ def extract_workspace_files(event: dict):
     label = f.get("label") or event.get("display_text") or ""
     mime = f.get("mime") or ""
     if path:
-        ext = "." + path.rsplit(".", 1)[-1] if "." in path else ""
+        ext = _path_ext(path)
         name = label + ext if label and ext and not label.endswith(ext) else (label or path.rsplit("/", 1)[-1])
         entry = {"workspace_path": path, "filename": name,
                  "content_type": mime}
@@ -366,7 +374,7 @@ def extract_workspace_files(event: dict):
     if m:
         p = _strip_sandbox("sandbox://" + m.group(2))
         if p:
-            ext = "." + p.rsplit(".", 1)[-1] if "." in p else ""
+            ext = _path_ext(p)
             name = m.group(1) + ext if m.group(1) and ext else (m.group(1) or p.rsplit("/", 1)[-1])
             return [{"workspace_path": p, "filename": name,
                      "content_type": mime}]
@@ -399,7 +407,7 @@ def extract_workspace_videos(event: dict):
                 continue
             vlabel = item.get("label") or event.get("display_text") or ""
             vmime = item.get("mime") or "video/mp4"
-            ext = "." + vpath.rsplit(".", 1)[-1] if "." in vpath else ""
+            ext = _path_ext(vpath)
             name = (vlabel + ext if vlabel and ext and not vlabel.endswith(ext)
                     else (vlabel or vpath.rsplit("/", 1)[-1]))
             entry = {"workspace_path": vpath, "filename": name, "content_type": vmime}
@@ -415,7 +423,7 @@ def extract_workspace_videos(event: dict):
     label = (f.get("label") or event.get("display_text") or "")
     mime = f.get("mime") or ""
     if path:
-        ext = "." + path.rsplit(".", 1)[-1] if "." in path else ""
+        ext = _path_ext(path)
         name = (label + ext if label and ext
                 and not label.endswith(ext)
                 else (label or path.rsplit("/", 1)[-1]))
@@ -430,7 +438,7 @@ def extract_workspace_videos(event: dict):
     if m:
         p = _strip_sandbox("sandbox://" + m.group(2))
         if p:
-            ext = "." + p.rsplit(".", 1)[-1] if "." in p else ""
+            ext = _path_ext(p)
             name = (m.group(1) + ext if m.group(1) and ext
                     else (m.group(1) or p.rsplit("/", 1)[-1]))
             return [{"workspace_path": p, "filename": name,

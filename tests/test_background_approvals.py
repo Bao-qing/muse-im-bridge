@@ -427,6 +427,35 @@ class BackgroundConfigCase(unittest.TestCase):
         AppConfig(qq=QQConfig(admin_id=["ADMIN"]),
                   gateway=GatewayConfig(background_approval_push="qq:ADMIN"))
 
+    def test_telegram_supported_in_gateway_config_feed_targets_and_debug_flag(self):
+        from muse_bridge.config.models import GatewayFeedConfig, TelegramConfig
+
+        gw = GatewayConfig(
+            background_approval_push="telegram:123456",
+            feed=GatewayFeedConfig(enabled=True, targets={"telegram": "chat"}),
+        )
+        AppConfig(
+            qq=QQConfig(enabled=False),
+            telegram=TelegramConfig(enabled=True, bot_token="123:ABC", admin_id=["123456"]),
+            gateway=gw,
+        )
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "config.json"
+            path.write_text(json.dumps({
+                "adapters": {
+                    "qq": {"enabled": False},
+                    "telegram": {"enabled": True, "bot_token": "123:ABC", "admin_id": ["123456"], "debug": True},
+                },
+                "gateway": {
+                    "background_approval_push": "telegram:123456",
+                    "feed": {"enabled": True, "targets": {"telegram": "chat"}},
+                },
+            }), encoding="utf-8")
+            loaded = ConfigLoader.load(str(path))
+            self.assertTrue(loaded.telegram.debug)
+            self.assertEqual(loaded.gateway.background_approval_push, "telegram:123456")
+            self.assertEqual(loaded.gateway.feed.targets, {"telegram": "chat"})
+
     def test_gateway_editor_can_set_clear_and_reject_invalid_destination(self):
         from manage import FullConfigEditor
         editor = FullConfigEditor({})

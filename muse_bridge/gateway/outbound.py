@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -201,6 +202,7 @@ class OutboundDispatcher:
         self._reference_account = None
         self.muse_service.interactions.register_namespace(self.platform, self.account_identity(), owner=self)
 
+        self._state_lock = threading.RLock()
         self._running = False
         self._stop_event = asyncio.Event()
         self._using_push_stream = False
@@ -268,13 +270,14 @@ class OutboundDispatcher:
         """
         if not session_id:
             return
-        if fresh:
-            self._gated.add(session_id)
-            self._uncreated_sessions.add(session_id)
-        else:
-            # A message was just posted to this session -> it now exists on server!
-            self._uncreated_sessions.discard(session_id)
-            self._pending_subscribe.add(session_id)
+        with self._state_lock:
+            if fresh:
+                self._gated.add(session_id)
+                self._uncreated_sessions.add(session_id)
+            else:
+                # A message was just posted to this session -> it now exists on server!
+                self._uncreated_sessions.discard(session_id)
+                self._pending_subscribe.add(session_id)
         self._hot_until[session_id] = time.monotonic() + max(5, self.config.session_hot_window_s)
 
     def _load_state(self) -> None:
@@ -294,9 +297,11 @@ class OutboundDispatcher:
         if not state_file:
             return
         try:
+            with self._state_lock:
+                seen_snapshot = list(self._seen_ids)[-2000:]
             atomic_json_write(state_file, {
                 "last_seq": self._last_seq,
-                "seen_ids": list(self._seen_ids)[-2000:],
+                "seen_ids": seen_snapshot,
                 "updated_ts": time.time(),
             })
         except Exception as exc:
@@ -349,12 +354,14 @@ class OutboundDispatcher:
         """Fetch authoritative history of one session and read workspace media."""
         try:
             hist = client.get_history(session_id, 25)
-            self._uncreated_sessions.discard(session_id)
+            with self._state_lock:
+                self._uncreated_sessions.discard(session_id)
         except Exception as e:
             msg = str(e).lower()
             if "status 404" in msg or "not_found" in msg or "session not found" in msg:
                 # Session not yet created on Muse server (lazy-created upon first message)
-                self._uncreated_sessions.add(session_id)
+                with self._state_lock:
+                    self._uncreated_sessions.add(session_id)
                 return []
             raise
 
@@ -402,6 +409,9 @@ class OutboundDispatcher:
                     self._touch_hot(session_id)
                     break
         return hist
+
+    def _needs_session_gate(self, session_id: str) -> bool:
+        return session_id not in self._gated
 
     def _is_event_already_handled(self, session_id: str, mid: str) -> bool:
         return bool(mid and (mid in self._seen_ids or self.deduplicator.is_delivered(mid)))
@@ -670,17 +680,57 @@ class OutboundDispatcher:
 
             client = None
             retry_in = 0.0
+            in_flight_done: Optional[asyncio.Event] = None
+            close_on_thread_exit = threading.Event()
+            connect_cancelled = threading.Event()
+            connected_holder: List[Any] = []
+
+            def _submit_thread(fn, *args):
+                nonlocal in_flight_done
+                done_ev = asyncio.Event()
+                in_flight_done = done_ev
+
+                def _wrapped():
+                    try:
+                        return fn(*args)
+                    finally:
+                        if close_on_thread_exit.is_set() and client is not None:
+                            try:
+                                client.close()
+                            except Exception:
+                                pass
+                        try:
+                            loop.call_soon_threadsafe(done_ev.set)
+                        except RuntimeError:
+                            pass
+
+                return loop.run_in_executor(None, _wrapped), done_ev
+
             try:
                 def _connect_client():
                     c = self.muse_service.create_client()
                     try:
                         c.connect()
-                        return c
                     except Exception:
                         c.close()
                         raise
+                    if connect_cancelled.is_set():
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
+                        return None
+                    connected_holder.append(c)
+                    return c
 
-                client = await loop.run_in_executor(None, _connect_client)
+                connect_fut, _ = _submit_thread(_connect_client)
+                try:
+                    client = await connect_fut
+                except asyncio.CancelledError:
+                    connect_cancelled.set()
+                    raise
+                if client is None:
+                    break
                 self.reset_login_alert()
 
                 # Compatibility fallback if a test mock does not implement `subscribe`
@@ -717,26 +767,28 @@ class OutboundDispatcher:
                         continue
 
                     # 1. Sync subscriptions & initial hydration for newly watched or re-activated sessions
-                    for sid in list(self._pending_subscribe):
-                        if sid in subscribed_sids and sid in self._gated:
-                            self._pending_subscribe.discard(sid)
-                    need_setup = [
-                        sid for sid in watched
-                        if (sid not in self._gated)
-                        or (sid in self._pending_subscribe)
-                        or (sid not in subscribed_sids and sid not in self._uncreated_sessions)
-                    ]
+                    with self._state_lock:
+                        for sid in list(self._pending_subscribe):
+                            if sid in subscribed_sids and sid in self._gated:
+                                self._pending_subscribe.discard(sid)
+                        need_setup = [
+                            sid for sid in watched
+                            if self._needs_session_gate(sid)
+                            or (sid in self._pending_subscribe)
+                            or (sid not in subscribed_sids and sid not in self._uncreated_sessions)
+                        ]
+                        gated_snapshot = set(self._gated)
+                        subscribed_snapshot = set(subscribed_sids)
 
                     if need_setup:
-                        def _setup_sessions(sids: List[str]) -> List[Tuple[str, List[dict], bool, bool]]:
-                            out: List[Tuple[str, List[dict], bool, bool]] = []
+                        def _setup_sessions(sids: List[str]) -> List[Tuple[str, List[dict], bool, bool, bool]]:
+                            out: List[Tuple[str, List[dict], bool, bool, bool]] = []
                             for sid in sids:
                                 if not self.session_mapper.owners(sid):
                                     continue
-                                is_init = sid not in self._gated
-                                self._pending_subscribe.discard(sid)
+                                is_init = sid not in gated_snapshot
                                 hist: List[dict] = []
-                                sub_ok = sid in subscribed_sids
+                                sub_ok = sid in subscribed_snapshot
 
                                 if not sub_ok:
                                     try:
@@ -748,18 +800,22 @@ class OutboundDispatcher:
                                         s_msg = str(se).lower()
                                         if "not found" in s_msg or "not_found" in s_msg or "404" in s_msg:
                                             # Lazy session not created on server yet; mark gated & wait for post_message
-                                            self._uncreated_sessions.add(sid)
-                                            out.append((sid, [], is_init, False))
+                                            out.append((sid, [], is_init, False, True))
                                             continue
                                         raise
 
                                 # Session exists on server: fetch history once for initial gate or post-create sync
                                 hist = self._fetch_session(client, sid)
-                                out.append((sid, hist, is_init, sub_ok))
+                                out.append((sid, hist, is_init, sub_ok, False))
                             return out
 
-                        setup_results = await loop.run_in_executor(None, _setup_sessions, need_setup)
-                        for sid, hist, is_init, sub_ok in setup_results:
+                        setup_fut, _ = _submit_thread(_setup_sessions, need_setup)
+                        setup_results = await setup_fut
+                        for sid, hist, is_init, sub_ok, is_uncreated in setup_results:
+                            with self._state_lock:
+                                self._pending_subscribe.discard(sid)
+                                if is_uncreated:
+                                    self._uncreated_sessions.add(sid)
                             if sub_ok:
                                 subscribed_sids.add(sid)
                                 trackers.setdefault(sid, PushTurnTracker(sid))
@@ -835,7 +891,8 @@ class OutboundDispatcher:
                                     synced.append((sid, reaction_events[sid]))
                         return synced, finished_sids
 
-                    synced_batches, finished_sids = await loop.run_in_executor(None, _read_And_sync_events)
+                    read_fut, _ = _submit_thread(_read_And_sync_events)
+                    synced_batches, finished_sids = await read_fut
                     for sid, hist in synced_batches:
                         await self._hydrate_and_dispatch(sid, hist, is_initial_gate=(sid not in self._gated))
                     for sid in finished_sids:
@@ -875,11 +932,21 @@ class OutboundDispatcher:
                     )
             finally:
                 self._using_push_stream = False
-                if client is not None:
+                if in_flight_done is not None and not in_flight_done.is_set():
                     try:
-                        await loop.run_in_executor(None, client.close)
-                    except Exception:
+                        await asyncio.wait_for(in_flight_done.wait(), timeout=3.0)
+                    except (Exception, asyncio.CancelledError):
                         pass
+                if client is None and connected_holder:
+                    client = connected_holder[0]
+                if client is not None:
+                    if in_flight_done is None or in_flight_done.is_set():
+                        try:
+                            await asyncio.shield(loop.run_in_executor(None, client.close))
+                        except (Exception, asyncio.CancelledError):
+                            pass
+                    else:
+                        close_on_thread_exit.set()
 
             if retry_in:
                 await self._wait_or_stop(retry_in)
@@ -1018,7 +1085,8 @@ class OutboundDispatcher:
         for event in ordered:
             role = event.get("role")
             mid = event.get("message_id")
-            seq = event.get("seq", 0)
+            raw_seq = event.get("seq")
+            seq = raw_seq if type(raw_seq) is int else 0
 
             if role == "user":
                 if last_user_mid and last_user_mid != mid:
@@ -1036,8 +1104,10 @@ class OutboundDispatcher:
             if not mid or mid in self._seen_ids:
                 continue
 
-            if self.deduplicator.is_delivered(mid) or self.deduplicator.is_processing(mid):
+            if self.deduplicator.is_delivered(mid):
                 self._seen_ids.add(mid)
+                continue
+            if self.deduplicator.is_processing(mid):
                 continue
 
             # Assistant message or presentation event

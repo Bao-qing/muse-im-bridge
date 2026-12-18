@@ -100,7 +100,10 @@ class CommandHandler:
 
         # Match exact ID or prefix
         lower = arg.lower()
-        matches = [s["session_id"] for s in sessions if s.get("session_id", "").lower().startswith(lower)]
+        matches = [
+            s["session_id"] for s in sessions
+            if isinstance(s, dict) and isinstance(s.get("session_id"), str) and s["session_id"].lower().startswith(lower)
+        ]
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
@@ -168,8 +171,6 @@ class CommandHandler:
         if name == "delete":
             if main_session_id and sid == main_session_id:
                 raise CommandError("主会话不能删除。")
-            client.delete_session(sid)
-            return f"已删除会话：{sid}。", active_session_id
             client.delete_session(sid)
             return f"已删除会话：{sid}。", active_session_id
 

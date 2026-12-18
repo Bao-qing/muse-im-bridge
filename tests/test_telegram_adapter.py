@@ -558,6 +558,57 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await adapter.deliver_reaction(env)).status, DeliveryStatus.REJECTED)
         self.assertEqual(self.requests, [])
 
+    async def test_multi_emoji_reaction_delta_updates_native_or_falls_back(self):
+        adapter = self.adapter()
+        self.responses["setMessageReaction"] = [ok(True), ok(True)]
+        # Adding a second native emoji updates Telegram's single native slot to the newly added emoji
+        env_add_native = ReactionEnvelope(
+            "multi-add-native", "private", str(USER_ID), ("id", "123:42"),
+            ("👍", "❤️"), added=("❤️",),
+        )
+        self.assertTrue((await adapter.deliver_reaction(env_add_native)).confirmed)
+        self.assertEqual(self.requests[-1], ("setMessageReaction", {
+            "chat_id": USER_ID, "message_id": 42,
+            "reaction": [{"type": "emoji", "emoji": "❤️"}],
+        }))
+
+        # Adding an unsupported emoji alongside an existing native one falls back to text delivery
+        env_add_unsupported = ReactionEnvelope(
+            "multi-add-unsupported", "private", str(USER_ID), ("id", "123:42"),
+            ("👍", "🫶"), added=("🫶",),
+        )
+        self.assertTrue((await adapter.deliver_reaction(env_add_unsupported)).confirmed)
+        self.assertEqual(self.requests[-1], ("sendMessage", {"chat_id": USER_ID, "text": "🫶"}))
+
+        # Removing one native emoji while two remain sets the latest remaining native emoji
+        env_rm = ReactionEnvelope(
+            "multi-rm", "private", str(USER_ID), ("id", "123:42"),
+            ("👍", "🔥"), removed=("❤️",), is_removal=True,
+        )
+        self.assertTrue((await adapter.deliver_reaction(env_rm)).confirmed)
+        self.assertEqual(self.requests[-1], ("setMessageReaction", {
+            "chat_id": USER_ID, "message_id": 42,
+            "reaction": [{"type": "emoji", "emoji": "🔥"}],
+        }))
+
+    async def test_external_url_media_downloaded_and_oversize_item_does_not_abort_remaining_media(self):
+        adapter = self.adapter(max_image_bytes=16)
+        adapter.client.download_url = AsyncMock(return_value=b"IMGDATA")
+        self.responses["sendPhoto"] = [ok({"message_id": 7, "chat": {"id": USER_ID}})]
+        env = DeliveryEnvelope(
+            "media-mixed", "private", str(USER_ID), "",
+            images=(
+                {"data": b"X" * 32, "filename": "too_big.jpg"},
+                {"url": "https://cdn.example.com/pic.jpg", "filename": "pic.jpg"},
+            ),
+        )
+        result = await adapter.deliver(env)
+        self.assertEqual(result.status, DeliveryStatus.PARTIAL)
+        self.assertEqual(len(result.receipts), 1)
+        self.assertIn("exceeds upload limit (32 > 16 bytes)", result.reason)
+        adapter.client.download_url.assert_awaited_once_with("https://cdn.example.com/pic.jpg", 16, label="image")
+        self.assertEqual([m for m, _ in self.requests], ["sendPhoto"])
+
     async def test_native_reaction_failure_never_falls_back_or_retries_unknown(self):
         adapter = self.adapter()
         self.responses["setMessageReaction"] = [reject(400), ok(False), httpx.ReadTimeout(TOKEN)]

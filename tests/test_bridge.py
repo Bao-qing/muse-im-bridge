@@ -111,6 +111,29 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.qq.ws_guid, "CUSTOM_GUID_123")
             self.assertEqual(cfg.qq.user_agent, "CustomBot/1.0")
 
+    def test_explicit_missing_config_and_invalid_types_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "does_not_exist.json")
+            with self.assertRaises(FileNotFoundError):
+                ConfigLoader.load(missing)
+
+            bad_bool = os.path.join(tmp, "bad_bool.json")
+            with open(bad_bool, "w", encoding="utf-8") as f:
+                json.dump({"adapters": {"qq": {"admin_only": "false"}}}, f)
+            with self.assertRaises(ValueError):
+                ConfigLoader.load(bad_bool)
+
+            bad_chunks = os.path.join(tmp, "bad_chunks.json")
+            with open(bad_chunks, "w", encoding="utf-8") as f:
+                json.dump({"adapters": {"qq": {"max_chunks": 0}}}, f)
+            with self.assertRaises(ValueError):
+                ConfigLoader.load(bad_chunks)
+
+            bool_admin = os.path.join(tmp, "bool_admin.json")
+            with open(bool_admin, "w", encoding="utf-8") as f:
+                json.dump({"adapters": {"qq": {"admin_id": True}}}, f)
+            self.assertEqual(ConfigLoader.load(bool_admin).qq.admin_id, [])
+
 
 class TestMessageAndSplitter(unittest.TestCase):
     def test_split_markdown_fences_preserved(self):
@@ -120,6 +143,20 @@ class TestMessageAndSplitter(unittest.TestCase):
         for p in parts:
             self.assertTrue(p.startswith("```python"))
             self.assertTrue(p.rstrip().endswith("```"))
+
+    def test_split_markdown_fence_opening_at_chunk_boundary_stays_balanced(self):
+        text = "hello world 12345\n```python\nx = 1\n```"
+        parts = split_markdown(text, limit=20)
+        self.assertEqual(parts, ["hello world 12345", "```python\nx = 1\n```"])
+
+    def test_split_markdown_long_line_inside_fence_respects_limit(self):
+        text = "```python\n" + ("a" * 80) + "\n```"
+        parts = split_markdown(text, limit=30)
+        self.assertGreater(len(parts), 1)
+        for p in parts:
+            self.assertLessEqual(len(p), 30)
+            self.assertTrue(p.startswith("```python\n"))
+            self.assertTrue(p.endswith("\n```"))
 
     def test_chunk_text_truncation(self):
         long_text = "\n\n".join(f"Paragraph {i} " + "A" * 200 for i in range(20))

@@ -343,6 +343,79 @@ class AsyncTests(Fixture, unittest.IsolatedAsyncioTestCase):
         await self.p._run_updates(AsyncMock(), lambda: next(running), asyncio.Event())
         self.p.reconcile.assert_awaited_once()
 
+    def test_wake_ignores_closed_loop_and_stream_finally_always_closes_client(self):
+        from muse_bridge.muse.approval_stream import ApprovalEventStream
+
+        self.p._wake_callback = MagicMock(side_effect=RuntimeError("Event loop is closed"))
+        self.p._wake()  # Must not raise
+
+        stream = ApprovalEventStream(self.p)
+        fake_client = MagicMock()
+        fake_client.connect.side_effect = RuntimeError("boom")
+        self.p.service.token_manager.has_credentials = MagicMock(return_value=True)
+        self.p.service.create_client = MagicMock(return_value=fake_client)
+
+        def fail_end(gen):
+            stream.stop.set()
+            raise RuntimeError("end_approval_stream failed")
+
+        self.p.end_approval_stream = fail_end
+        with self.assertRaises(RuntimeError):
+            stream.run()
+        fake_client.close.assert_called_once()
+
+    def test_fetch_approvals_404_on_vanished_approval_resolves_instead_of_looping(self):
+        from muse_bridge.muse.client.errors import RPCError
+
+        self.p.manager.managed_sessions.add("s1")
+        item = self.p.upsert_approval(row("apr-vanished", "s1"))
+        self.assertIsNotNone(item)
+        self.assertEqual(len(self.p.manager.pending_approvals()), 1)
+
+        def fake_request(method, path, body=None):
+            if path == "/approvals":
+                return {"pending": [], "recent": []}
+            if path == "/approvals/apr-vanished":
+                raise RPCError("GET", path, 404, b"not found")
+            raise AssertionError(f"unexpected {method} {path}")
+
+        self.p.request = fake_request
+        pending = self.p.fetch_approvals()
+        self.assertEqual(pending, [])
+        self.assertTrue(self.p.manager.approvals_ready)
+        self.assertTrue(item.terminal)
+        self.assertEqual(item.state, "timed_out")
+
+    async def test_submit_approval_preserves_concurrent_terminal_update_and_cleans_lock(self):
+        self.p.manager.managed_sessions.add("s1")
+        initial = row("apr-race", "s1", decision_options=[
+            {"kind": "allow_once", "label": {"kind": "allow_once"}, "label_text": "允许一次"},
+            {"kind": "deny", "label": {"kind": "deny"}, "label_text": "拒绝"},
+        ])
+        item = self.p.upsert_approval(initial)
+        get_count = [0]
+
+        def fake_request(method, path, body=None):
+            if path == "/approvals":
+                return {"pending": [initial], "recent": []}
+            if path == "/approvals/apr-race" and method == "GET":
+                get_count[0] += 1
+                if get_count[0] == 1:
+                    return {"approval": initial}
+                # Simulate background stream resolving the approval concurrently while post-decide GET fails
+                self.assertTrue(self.accept(recent=[row("apr-race", "s1", status="approved")], seq=2))
+                raise RuntimeError("transient network drop")
+            if path == "/approvals/apr-race/decide" and method == "POST":
+                raise RuntimeError("timeout after send")
+            raise AssertionError(f"unexpected {method} {path}")
+
+        self.p.request = fake_request
+        reply = await self.p.submit_approval(item, "1")
+        self.assertIn("已允许", reply)
+        self.assertTrue(item.terminal)
+        self.assertEqual(item.state, "approved")
+        self.assertNotIn("apr-race", self.p._decision_locks)
+
 
 class SubscriptionEndTests(unittest.TestCase):
     def test_final_chunk_event_is_delivered_once_then_connection_lost(self):

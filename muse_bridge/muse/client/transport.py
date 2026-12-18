@@ -29,7 +29,7 @@ import os
 import socket
 import ssl
 import struct
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PrivateKey,
@@ -163,57 +163,73 @@ class WS:
         trace_event("muse.websocket", "connect.start", connection_id=self._log_connection_id, url=url)
         u = urlparse(url)
         host = u.hostname
+        target_port = u.port or (443 if u.scheme == "wss" else 80)
         path = u.path + ("?" + u.query if u.query else "")
-        if direct:
-            s = socket.create_connection((host, 443), timeout=15)
-        elif proxy_url:
-            px = urlparse(proxy_url)
-            if not px.hostname:
-                raise RuntimeError(f"bad proxy_url: {proxy_url!r}")
-            s = socket.create_connection((px.hostname, px.port), timeout=15)
-            auth = ""
-            if px.username:
-                cred = base64.b64encode(
-                    f"{px.username}:{px.password}".encode()).decode()
-                auth = f"Proxy-Authorization: Basic {cred}\r\n"
-            s.sendall(
-                f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n{auth}\r\n".encode()
+        s = None
+        self.sock = None
+        try:
+            if direct:
+                s = socket.create_connection((host, target_port), timeout=15)
+            elif proxy_url:
+                px = urlparse(proxy_url)
+                if not px.hostname:
+                    raise RuntimeError(f"bad proxy_url: {proxy_url!r}")
+                px_port = px.port or (443 if px.scheme == "https" else 80)
+                s = socket.create_connection((px.hostname, px_port), timeout=15)
+                auth = ""
+                if px.username is not None:
+                    cred = base64.b64encode(
+                        f"{unquote(px.username)}:{unquote(px.password or '')}".encode()).decode()
+                    auth = f"Proxy-Authorization: Basic {cred}\r\n"
+                s.sendall(
+                    f"CONNECT {host}:{target_port} HTTP/1.1\r\nHost: {host}:{target_port}\r\n{auth}\r\n".encode()
+                )
+                resp = self._read_until(s, b"\r\n\r\n")
+                status = resp.split(b"\r\n")[0].decode(errors="replace")
+                if " 200" not in status:
+                    raise RuntimeError(f"proxy CONNECT failed: {status}")
+            else:
+                raise RuntimeError(
+                    "WS route is not configured: pass proxy_url, or direct=True")
+            self._enable_tcp_keepalive(s)
+            ctx = ssl.create_default_context()
+            ctx.set_alpn_protocols(["http/1.1"])
+            self.sock = ctx.wrap_socket(s, server_hostname=host)
+            self.sock.settimeout(20.0)
+            self.buf = b""
+            self._recv_frags = []
+            self._recv_opcode = None
+            key = base64.b64encode(os.urandom(16)).decode()
+            req = (
+                f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n"
+                f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\nOrigin: https://muse.ai\r\n"
+                f"User-Agent: {UA}\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n"
+                f"Accept-Language: zh-CN,zh;q=0.9\r\nPragma: no-cache\r\n"
+                f"Cache-Control: no-cache\r\n"
+                + ("Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n"
+                   if permessage_deflate else "") + "\r\n"
             )
-            resp = self._read_until(s, b"\r\n\r\n")
-            status = resp.split(b"\r\n")[0].decode()
-            if " 200" not in status:
-                raise RuntimeError(f"proxy CONNECT failed: {status}")
-        else:
-            raise RuntimeError(
-                "WS route is not configured: pass proxy_url, or direct=True")
-        self._enable_tcp_keepalive(s)
-        ctx = ssl.create_default_context()
-        ctx.set_alpn_protocols(["http/1.1"])
-        self.sock = ctx.wrap_socket(s, server_hostname=host)
-        self.sock.settimeout(20.0)
-        self.buf = b""
-        self._recv_frags = []
-        self._recv_opcode = None
-        key = base64.b64encode(os.urandom(16)).decode()
-        req = (
-            f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n"
-            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\nOrigin: https://muse.ai\r\n"
-            f"User-Agent: {UA}\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n"
-            f"Accept-Language: zh-CN,zh;q=0.9\r\nPragma: no-cache\r\n"
-            f"Cache-Control: no-cache\r\n"
-            + ("Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n"
-               if permessage_deflate else "") + "\r\n"
-        )
-        self.sock.sendall(req.encode())
-        resp = self._read_until(self.sock, b"\r\n\r\n")
-        head = resp.split(b"\r\n\r\n")[0].decode(errors="replace")
-        if " 101" not in head.split("\r\n")[0]:
-            self.sock.close()
-            status_line = head.split("\r\n", 1)[0].split()
-            status = int(status_line[1]) if len(status_line) > 1 and status_line[1].isdigit() else None
-            raise WebSocketUpgradeError(status)
-        self.buf = resp.split(b"\r\n\r\n", 1)[1]
+            self.sock.sendall(req.encode())
+            resp = self._read_until(self.sock, b"\r\n\r\n")
+            if b"\r\n\r\n" not in resp:
+                raise WebSocketUpgradeError(None)
+            head_bytes, leftover = resp.split(b"\r\n\r\n", 1)
+            head = head_bytes.decode(errors="replace")
+            if " 101" not in head.split("\r\n")[0]:
+                status_line = head.split("\r\n", 1)[0].split()
+                status = int(status_line[1]) if len(status_line) > 1 and status_line[1].isdigit() else None
+                raise WebSocketUpgradeError(status)
+            self.buf = leftover
+        except BaseException:
+            sock_to_close = self.sock or s
+            if sock_to_close is not None:
+                try:
+                    sock_to_close.close()
+                except Exception:
+                    pass
+            self.sock = None
+            raise
 
     @staticmethod
     def _enable_tcp_keepalive(sock) -> None:
@@ -250,7 +266,7 @@ class WS:
             self.buf = self.buf[n:]
         return out
 
-    def send(self, data: bytes, opcode: int = 2):
+    def send(self, data: bytes, opcode: int = 2, timeout: float = 20.0):
         mask = os.urandom(4)
         ln = len(data)
         if ln < 126:
@@ -260,6 +276,8 @@ class WS:
         else:
             hdr = bytes([0x80 | opcode, 0x80 | 127]) + struct.pack(">Q", ln)
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        if hasattr(self.sock, "settimeout"):
+            self.sock.settimeout(timeout)
         self.sock.sendall(hdr + mask + masked)
         trace_event("muse.websocket", "frame.send", connection_id=self._log_connection_id, opcode=opcode, bytes=ln)
 
@@ -285,11 +303,14 @@ class WS:
             trace_event("muse.websocket", "frame.receive", connection_id=self._log_connection_id, opcode=opcode, bytes=ln, final=bool(fin))
             if opcode == 9:  # ping
                 self.send(payload, opcode=10)
+                self.sock.settimeout(timeout)
                 continue
             if opcode == 10:  # pong is not a Noise message
                 continue
             if opcode == 8:
                 raise ConnectionError(f"ws closed by server: {payload[:120]}")
+            if b0 & 0x40:
+                raise ConnectionError("unsupported compressed ws frame")
             if opcode in (1, 2):
                 if self._recv_opcode is not None:
                     raise ConnectionError("new ws data frame during fragmented message")

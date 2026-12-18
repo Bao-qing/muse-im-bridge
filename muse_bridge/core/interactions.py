@@ -59,6 +59,9 @@ class InteractionManager:
         namespace = (str(platform), str(account))
         self._namespaces[owner if owner is not None else namespace] = namespace
 
+    def unregister_namespace(self, owner):
+        self._namespaces.pop(owner, None)
+
     def target_key(self, target):
         if len(target) > 2:
             return tuple(target)
