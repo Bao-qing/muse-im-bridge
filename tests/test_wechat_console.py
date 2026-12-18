@@ -22,9 +22,10 @@ from unittest import mock
 import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
+CLI_PATH = ROOT / "tools" / "wechat_cli.py"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-_SPEC = importlib.util.spec_from_file_location("wechat_manual_console", Path(__file__).with_name("wechat_cli.py"))
+_SPEC = importlib.util.spec_from_file_location("wechat_manual_console", CLI_PATH)
 console = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = console
 _SPEC.loader.exec_module(console)
@@ -631,9 +632,9 @@ class ConfigAndEntrypointTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
-    def test_direct_script_help_works_without_tests_package_or_network(self):
+    def test_direct_script_help_works_outside_repository(self):
         with tempfile.TemporaryDirectory() as directory:
-            result = subprocess.run([sys.executable, str(Path(__file__).with_name("wechat_cli.py")), "--help"],
+            result = subprocess.run([sys.executable, str(CLI_PATH), "--help"],
                                     cwd=directory, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         self.assertIn(b"--config", result.stdout)
@@ -661,7 +662,7 @@ async def run():
 asyncio.run(run())
 """
         with tempfile.TemporaryDirectory() as directory:
-            result = subprocess.run([sys.executable, "-c", code, str(Path(__file__).parent)],
+            result = subprocess.run([sys.executable, "-c", code, str(CLI_PATH.parent)],
                                     cwd=directory, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 

@@ -61,13 +61,13 @@ state_dir/accounts/<sha256(bot_id 的 UTF-8 字节)[:24]>/
 仓库根目录运行，不启动 Muse、不读取 Muse Cookie：
 
 ```bash
-python tests/wechat_cli.py --config config.json
+python tools/wechat_cli.py --config config.json
 ```
 
 默认先选择复用已保存登录或扫码登录；显式重新扫码可直接运行：
 
 ```bash
-python tests/wechat_cli.py --config config.json --login
+python tools/wechat_cli.py --config config.json --login
 ```
 
 控制台复用微信 client/auth/state/gateway/media/sender，直接长轮询并打印收到的个人消息。普通文字发送到当前目标；默认扫码用户，`/to <用户ID>` 和 `--to` 可更换目标，`/peers` 查看最近收到消息的联系人。发送前需已有该用户的 context，缺失时提示对方先发来一条消息。

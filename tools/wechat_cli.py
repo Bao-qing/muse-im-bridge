@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standalone manual iLink console (not a Muse bridge or an automated test).
 
-From the repository root: python tests/wechat_cli.py --config config.json
+From the repository root: python tools/wechat_cli.py --config config.json
 Use --login to scan before entering, --to USER to choose a recipient. Relative
 config/state/media paths follow the working directory, as in the bridge itself.
 The default download directory is covered by the repository's data/ gitignore.
@@ -31,7 +31,7 @@ import time
 import traceback
 import unicodedata
 
-# Support the requested direct-script invocation without tests/__init__.py.
+# Add the repository root when running the script directly.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -409,7 +409,7 @@ class WeChatConsole:
         if command == "/help":
             self.emit(HELP)
         elif command in {"/login", "/登录"}:
-            self.emit("运行中不切换账号。请 /quit 后用 python tests/wechat_cli.py --config PATH --login 重启。")
+            self.emit("运行中不切换账号。请 /quit 后用 python tools/wechat_cli.py --config PATH --login 重启。")
         elif command == "/to":
             if not valid_id(argument):
                 self.emit("用法: /to USER（非空、无空格的 user_id）")

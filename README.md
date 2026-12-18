@@ -437,9 +437,9 @@ Windows 用户也可直接双击根目录下的 [`start.bat`](start.bat) 启动�
    - `data/wechat/` 下保存明文 JSON 凭据与上下文，请严格控制目录权限并切勿公开分享。
 5. **独立微信协议调试台**：无需启动 Muse 即可单独验证微信收发（**使用前请先停止同账号网桥**，两者共享游标）：
    ```bash
-   python tests/wechat_cli.py --config config.json
+   python tools/wechat_cli.py --config config.json
    # 需要重新扫码时：
-   python tests/wechat_cli.py --config config.json --login
+   python tools/wechat_cli.py --config config.json --login
    ```
    支持 `/image <路径>`、`/file <路径>`、`/video <路径>`、`/to <用户ID>`、`/peers`、`/status`、`/help`、`/quit`，接收媒体默认保存至 `data/wechat_cli/downloads/`。
 
@@ -792,8 +792,8 @@ muse-im-bridge/
 │       └── wechat/              # 微信 iLink 适配器（扫码认证、媒体加解密）
 ├── assets/                      # 项目图标与 README 演示截图（assets/demo/）
 ├── docs/                        # 架构设计与协议技术文档
-├── tools/                       # 辅助脚本（cfproxy.js Worker 代理、login.py 登录、export_cookies.js 导出、onebot_live.py 联调）
-└── tests/                       # 单元测试套件与独立微信协议 CLI（tests/wechat_cli.py）
+├── tools/                       # 辅助脚本（Worker 代理、登录、导出、OneBot 联调、wechat_cli.py 微信调试）
+└── tests/                       # 单元测试套件
 ```
 
 ### 技术文档索引
